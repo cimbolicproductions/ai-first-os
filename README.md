@@ -54,15 +54,22 @@ aios autostart on|off|status # Manage sign-in autostart
 **Board** uses the authenticated Agent Tasks spreadsheet set in the private profile at
 `connectors.sheetsSync.boardId`. Reading it does not require turning on outbound Sheets sync.
 It shows Open, In progress, and Waiting on Dom rows.
+Tasks are grouped by their Sheet project when supplied and otherwise by known project names and aliases.
+Optional `connectors.sheetsSync.projectLabels` entries with `name` and `aliases` can give the Board clearer labels.
 
 On Windows, set `transport.boardWake` in the same profile to the existing bridge's absolute
-`queueDir`, `stateDir`, and `logPath`, and its Task Scheduler `taskName`. The queue panel
+`queueDir`, `stateDir`, and `logPath`, and its Task Scheduler `taskName`. Set `watcherConfigPath` to
+the matching watcher's configuration file to show its model and effort settings. The queue panel
 displays actual bridge files. **Resume** runs that task and waits for it to come up and, if
 the queue was full, free a slot. SSH and the app use the same file format.
 
 The installed Windows bridge routes wakes for Claude and Codex using the current sheet
 assignment. **Start** and **Continue** recheck that assignment before queuing. The picker
 shows when a different owner or a bridge without a Gemini or Juno lane prevents a wake.
+
+On Windows, `models.preferCodexDesktop` selects the registered Codex desktop package for app work. It locates the
+current installed package after updates. This app setting and the separate wake watcher model policy apply to
+different execution paths.
 
 ## Development & Verification
 

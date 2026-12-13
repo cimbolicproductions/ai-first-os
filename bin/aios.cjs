@@ -337,12 +337,15 @@ async function main(argv = process.argv.slice(2)) {
     try {
       let report = null;
       if (flags.refresh) {
-        const installed = detectHarnesses({ workspaceRoot: flags.profileDir }).filter(a => a.installed && a.headless).map(a => a.id);
+        const detected = detectHarnesses({
+          workspaceRoot: flags.profileDir, preferCodexDesktop: profile.models?.preferCodexDesktop === true,
+        });
+        const installed = detected.filter(a => a.installed && a.headless).map(a => a.id);
         report = await refreshModelCatalog({
           store,
           profile,
           providers: installed,
-          listModelsForProvider: provider => listLiveModels(provider),
+          listModelsForProvider: provider => listLiveModels(provider, { detect: () => detected }),
         });
       }
       const models = store.listModels();

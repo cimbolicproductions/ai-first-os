@@ -7,12 +7,13 @@ const { PassThrough } = require("node:stream");
 const { randomUUID } = require("node:crypto");
 const os = require("node:os");
 const path = require("node:path");
-const { runHarness } = require("../../lib/v2/harnesses.cjs");
+const { detectHarnesses, runHarness } = require("../../lib/v2/harnesses.cjs");
 const { classifyProviderFailure } = require("../../lib/v2/quota.cjs");
 
 function fakeProcess({ stdout = "", stderr = "", exitCode = 0 }) {
   const fixture = { args: [], input: "" };
-  fixture.spawn = (_file, args) => {
+  fixture.spawn = (file, args) => {
+    fixture.file = file;
     fixture.args = args;
     const child = new EventEmitter();
     child.stdin = new PassThrough();
@@ -28,6 +29,28 @@ function fakeProcess({ stdout = "", stderr = "", exitCode = 0 }) {
   };
   return fixture;
 }
+
+test("Codex stages launch the selected desktop executable with the assigned model and effort", async () => {
+  const desktopPath = path.join(os.tmpdir(), "registered-codex.exe");
+  const detected = detectHarnesses({
+    preferCodexDesktop: true,
+    resolveCodexDesktop: () => desktopPath,
+    execProbe: () => ({ status: 0, stdout: "Logged in" }),
+  });
+  assert.equal(detected.find(agent => agent.id === "codex").workerPath, desktopPath);
+  const fixture = fakeProcess({ stdout: 'AIOS-RESULT: {"status":"answer","answer":"Verified"}' });
+  const result = await runHarness({
+    ...readOptions(fixture, "codex"),
+    workerPath: desktopPath,
+    model: "gpt-6.2-sol",
+    effort: "ultra",
+    detect: () => assert.fail("Re-detecting could select the old PATH executable"),
+  });
+  assert.equal(result.ok, true);
+  assert.equal(fixture.file, desktopPath);
+  assert.ok(fixture.args.includes("gpt-6.2-sol"));
+  assert.ok(fixture.args.includes('model_reasoning_effort="ultra"'));
+});
 
 function readOptions(fixture, provider = "antigravity") {
   return {
