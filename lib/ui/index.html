@@ -115,7 +115,7 @@
       <h3 id="boardTitle">Agent Tasks</h3>
       <button type="button" id="closeBoard" class="icon-btn" aria-label="Close Board">✕</button>
     </div>
-    <div class="modal-body">
+    <div class="modal-body board-body">
       <section class="board-queue" aria-labelledby="boardQueueTitle">
         <div>
           <h4 id="boardQueueTitle">Laptop wake queue</h4>
@@ -124,13 +124,20 @@
           <p id="boardQueueError" class="status-msg" hidden></p>
         </div>
         <button type="button" id="boardResume" class="btn primary small" disabled>Resume</button>
+        <div id="boardWakeModels" class="board-wake-models" aria-label="Configured wake models" hidden></div>
       </section>
       <div class="section-head board-list-head">
-        <h4>Open tasks</h4>
-        <button type="button" id="boardRefresh" class="btn secondary small">Refresh</button>
+        <div>
+          <h4>Open tasks by project</h4>
+          <p id="boardTaskCount" class="board-secondary"></p>
+        </div>
+        <div class="board-tools">
+          <input type="search" id="boardSearch" aria-label="Search tasks and projects" placeholder="Search tasks and projects">
+          <button type="button" id="boardRefresh" class="btn secondary small">Refresh</button>
+        </div>
       </div>
       <p id="boardStatus" class="status-msg" role="status"></p>
-      <ul id="boardRows" class="board-list"></ul>
+      <div id="boardRows" class="board-list"></div>
     </div>
   </div>
 </dialog>

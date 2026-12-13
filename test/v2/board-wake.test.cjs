@@ -48,7 +48,7 @@ test("Resume clears the stop marker and confirms the same watcher freed a full s
   fs.writeFileSync(marker, "");
   assert.deepEqual(bridge.getStatus(), {
     state: "paused", waiting: 5, capacity: 5, rowIds: ["P1", "P2", "P3", "P4", "P5"],
-    agents: ["Claude", "Codex"], lastError: null,
+    agents: ["Claude", "Codex"], models: [], lastError: null,
   });
   const resuming = bridge.resume();
   assert.equal(bridge.resume(), resuming);
@@ -65,6 +65,26 @@ test("Resume reports an actual watcher failure instead of scheduler acceptance",
   const { bridge } = bridgeFixture(t, { startFailure: true });
   await assert.rejects(bridge.resume(), { code: "WAKE_START_FAILED", message: /board connection unavailable/ });
   assert.equal(bridge.getStatus().state, "paused");
+});
+
+test("Wake status shows the configured models only for the matching watcher", t => {
+  const { root, queueDir, stateDir, taskName } = bridgeFixture(t);
+  const watcherConfigPath = path.join(root, "watcher.json");
+  const bridge = createBoardWakeBridge({
+    queueDir, stateDir, logPath: path.join(root, "watcher.log"), taskName, watcherConfigPath,
+  }, { platform: "win32" });
+  const watcher = { queueDir, stateDir, policy: { workerModels: {
+    Claude: { model: "claude-opus-example", effort: "xhigh" },
+    Codex: { model: "gpt-sol-example", reasoningEffort: "ultra" },
+  } }, privateValue: "must not leave the config" };
+  fs.writeFileSync(watcherConfigPath, JSON.stringify(watcher));
+  assert.deepEqual(bridge.getStatus().models, [
+    { agent: "Claude", modelId: "claude-opus-example", effort: "xhigh" },
+    { agent: "Codex", modelId: "gpt-sol-example", effort: "ultra" },
+  ]);
+  assert.doesNotMatch(JSON.stringify(bridge.getStatus()), /must not leave the config/);
+  fs.writeFileSync(watcherConfigPath, JSON.stringify({ ...watcher, queueDir: root }));
+  assert.deepEqual(bridge.getStatus().models, []);
 });
 
 test("Only one compatible wake is written for a retried Start request", async t => {
@@ -98,13 +118,22 @@ test("A failed route, changed owner, or full queue publishes no wake", async t =
 test("Desktop Board reads unfinished live rows and cannot be operated by a phone token", async t => {
   const { root, bridge, queueDir } = bridgeFixture(t);
   const profileDir = path.join(root, "profile");
-  saveProfile({ connectors: { sheetsSync: { boardId: "test-board", enabled: false } } }, { profileDir });
+  saveProfile({
+    projectRoots: [],
+    projects: [{ name: "Example project", path: root, aliases: ["Example"] }],
+    connectors: { sheetsSync: { boardId: "test-board", enabled: false } },
+  }, { profileDir });
   const columns = {
-    "A1:E1": [["ID", "Task", "To", "Status", "Order"]],
+    "A1:E1": [["ID", "Task", "To", "Status", "Project"]],
     "A2:D4": [
       ["P17", "Example change", "Claude", "Open"],
       ["P20", "Already done", "Codex", "Done"],
       ["P23", "Approval required", "Juno", "Waiting on Dom"],
+    ],
+    "A2:E4": [
+      ["P17", "Example change", "Claude", "Open", ""],
+      ["P20", "Already done", "Codex", "Done", "Archive"],
+      ["P23", "Approval required", "Juno", "Waiting on Dom", "Owner projects"],
     ],
   };
   const daemon = createDaemon({
@@ -127,8 +156,8 @@ test("Desktop Board reads unfinished live rows and cannot be operated by a phone
   const endpoint = url + "/api/v2/board";
   const rows = await (await fetch(endpoint)).json();
   assert.deepEqual(rows.tasks, [
-    { id: "P17", title: "Example change", assignee: "Claude", status: "Open" },
-    { id: "P23", title: "Approval required", assignee: "Juno", status: "Waiting on Dom" },
+    { id: "P17", title: "Example change", assignee: "Claude", status: "Open", project: "Example project" },
+    { id: "P23", title: "Approval required", assignee: "Juno", status: "Waiting on Dom", project: "Owner projects" },
   ]);
   const post = (taskId, headers = {}) => fetch(endpoint + "/wake", {
     method: "POST",
