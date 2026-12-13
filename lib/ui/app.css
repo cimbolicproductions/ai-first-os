@@ -790,6 +790,24 @@ body {
   font-size: 13px;
   max-width: 240px;
 }
+.board-box { width: 790px; }
+.board-queue {
+  display: flex;
+  justify-content: space-between;
+  align-items: start;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.board-queue p { margin-top: 4px; }
+.board-list-head + .status-msg:empty { display: none; }
+.board-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.board-row-task { flex: 1 1 300px; min-width: 0; overflow-wrap: anywhere; }
+.board-row-task p { margin-top: 4px; }
+.board-row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.board-row-feedback { flex-basis: 100%; }
+.board-row-feedback:empty { display: none; }
 .model-controls {
   display: flex;
   align-items: center;

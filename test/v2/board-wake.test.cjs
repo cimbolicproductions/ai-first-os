@@ -1,0 +1,143 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { randomUUID } = require("node:crypto");
+const test = require("node:test");
+const { createBoardWakeBridge } = require("../../lib/v2/board-wake.cjs");
+const { createDaemon } = require("../../lib/v2/daemon.cjs");
+const { saveProfile } = require("../../lib/v2/profile.cjs");
+
+function bridgeFixture(t, { waiting = 0, startFailure = false } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "aios-board-wake-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const queueDir = path.join(root, "queue");
+  const stateDir = path.join(root, "state");
+  const logPath = path.join(root, "watcher.log");
+  const taskName = "Example wake watcher";
+  fs.mkdirSync(queueDir);
+  fs.mkdirSync(stateDir);
+  for (let i = 1; i <= waiting; i++) {
+    fs.writeFileSync(path.join(queueDir, "20000101T000000000Z-P" + i + ".wake"), "P" + i);
+  }
+  const started = [];
+  const bridge = createBoardWakeBridge({ queueDir, stateDir, logPath, taskName }, {
+    platform: "win32",
+    isProcessAlive: pid => pid === 123,
+    pollMs: 2,
+    timeoutMs: 200,
+    async startWatcher(name) {
+      started.push(name);
+      if (startFailure) {
+        fs.writeFileSync(logPath, new Date().toISOString() + " CONTROLLER STOPPED: board connection unavailable\n");
+        return;
+      }
+      fs.writeFileSync(path.join(stateDir, "watcher.pid.json"), '{"pid":123}');
+      fs.writeFileSync(logPath, new Date().toISOString() + " P86 controller started; fixture\n");
+      if (waiting) fs.unlinkSync(path.join(queueDir, "20000101T000000000Z-P1.wake"));
+    },
+  });
+  return { root, queueDir, stateDir, taskName, bridge, started };
+}
+
+test("Resume clears the stop marker and confirms the same watcher freed a full slot", async t => {
+  const { bridge, stateDir, taskName, started } = bridgeFixture(t, { waiting: 5 });
+  const marker = path.join(stateDir, "stop.request");
+  fs.writeFileSync(marker, "");
+  assert.deepEqual(bridge.getStatus(), {
+    state: "paused", waiting: 5, capacity: 5, rowIds: ["P1", "P2", "P3", "P4", "P5"],
+    agents: ["Claude", "Codex"], lastError: null,
+  });
+  const resuming = bridge.resume();
+  assert.equal(bridge.resume(), resuming);
+  const status = await resuming;
+  assert.equal(status.state, "running");
+  assert.equal(status.waiting, 4);
+  assert.deepEqual(started, [taskName]);
+  assert.equal(fs.existsSync(marker), false);
+  assert.equal((await bridge.dispatch({ taskId: "P50", agent: "Claude", requestId: randomUUID() },
+    async () => ({ assignee: "Claude" }))).result, "QUEUED");
+});
+
+test("Resume reports an actual watcher failure instead of scheduler acceptance", async t => {
+  const { bridge } = bridgeFixture(t, { startFailure: true });
+  await assert.rejects(bridge.resume(), { code: "WAKE_START_FAILED", message: /board connection unavailable/ });
+  assert.equal(bridge.getStatus().state, "paused");
+});
+
+test("Only one compatible wake is written for a retried Start request", async t => {
+  const { bridge, queueDir } = bridgeFixture(t);
+  const request = { taskId: "P17", agent: "Claude", requestId: randomUUID() };
+  const task = async () => ({ assignee: "Claude" });
+  const [first, retry] = await Promise.all([bridge.dispatch(request, task), bridge.dispatch(request, task)]);
+  assert.deepEqual(first, retry);
+  assert.equal(first.result, "QUEUED");
+  const [filename] = fs.readdirSync(queueDir);
+  assert.deepEqual(fs.readdirSync(queueDir), [filename]);
+  assert.match(filename, /^\d{8}T\d{9}Z-P17\.wake$/);
+  assert.equal(fs.readFileSync(path.join(queueDir, filename), "utf8"), "P17");
+  await assert.rejects(bridge.dispatch({ ...request, requestId: randomUUID() }, task), { code: "WAKE_ALREADY_WAITING" });
+  fs.unlinkSync(path.join(queueDir, filename));
+  assert.deepEqual(await bridge.dispatch(request, task), first);
+  assert.deepEqual(fs.readdirSync(queueDir), []);
+});
+
+test("A failed route, changed owner, or full queue publishes no wake", async t => {
+  const { bridge, queueDir } = bridgeFixture(t, { waiting: 5 });
+  const request = { taskId: "P17", agent: "Claude", requestId: randomUUID() };
+  assert.throws(() => bridge.dispatch({ ...request, agent: "Gemini" }, () => assert.fail("Unexpected read")), {
+    code: "WAKE_AGENT_UNAVAILABLE",
+  });
+  await assert.rejects(bridge.dispatch(request, async () => ({ assignee: "Codex" })), { code: "WAKE_OWNER_MISMATCH" });
+  await assert.rejects(bridge.dispatch(request, async () => ({ assignee: "Claude" })), { code: "WAKE_QUEUE_FULL" });
+  assert.equal(fs.readdirSync(queueDir).length, 5);
+});
+
+test("Desktop Board reads unfinished live rows and cannot be operated by a phone token", async t => {
+  const { root, bridge, queueDir } = bridgeFixture(t);
+  const profileDir = path.join(root, "profile");
+  saveProfile({ connectors: { sheetsSync: { boardId: "test-board", enabled: false } } }, { profileDir });
+  const columns = {
+    "A1:E1": [["ID", "Task", "To", "Status", "Order"]],
+    "A2:D4": [
+      ["P17", "Example change", "Claude", "Open"],
+      ["P20", "Already done", "Codex", "Done"],
+      ["P23", "Approval required", "Juno", "Waiting on Dom"],
+    ],
+  };
+  const daemon = createDaemon({
+    profileDir,
+    dbPath: ":memory:",
+    wakeBridge: bridge,
+    vault: { get: () => "phone-test-token", set() {} },
+    detect: () => [],
+    async callGoogleDrive(tool, args) {
+      assert.equal(args.spreadsheet_id, "test-board");
+      if (tool === "get_spreadsheet_metadata") {
+        return { sheets: [{ properties: { title: "Tasks", gridProperties: { rowCount: 4, columnCount: 5 } } }] };
+      }
+      assert.ok(Object.hasOwn(columns, args.range));
+      return { values: columns[args.range] };
+    },
+  });
+  const { url } = await daemon.start({ port: 0 });
+  t.after(() => daemon.stop());
+  const endpoint = url + "/api/v2/board";
+  const rows = await (await fetch(endpoint)).json();
+  assert.deepEqual(rows.tasks, [
+    { id: "P17", title: "Example change", assignee: "Claude", status: "Open" },
+    { id: "P23", title: "Approval required", assignee: "Juno", status: "Waiting on Dom" },
+  ]);
+  const post = (taskId, headers = {}) => fetch(endpoint + "/wake", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify({ taskId, agent: "Claude", requestId: randomUUID() }),
+  });
+  assert.equal((await post("P17", { authorization: "Bearer phone-test-token" })).status, 403);
+  assert.equal((await post("P17", { origin: "https://another.example" })).status, 403);
+  assert.equal((await (await post("P20")).json()).code, "WAKE_TASK_UNAVAILABLE");
+  assert.equal((await (await post("P17")).json()).result, "QUEUED");
+  assert.equal(fs.readdirSync(queueDir).length, 1);
+});
