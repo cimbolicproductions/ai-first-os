@@ -67,8 +67,8 @@ The installed Windows bridge routes wakes for Claude and Codex using the current
 assignment. **Start** and **Continue** recheck that assignment before queuing. The picker
 shows when a different owner or a bridge without a Gemini or Juno lane prevents a wake.
 
-On Windows, `models.preferCodexDesktop` selects the registered Codex desktop package for app work. It locates the
-current installed package after updates. This app setting and the separate wake watcher model policy apply to
+On Windows, `models.preferCodexDesktop` selects the registered Codex desktop package for app work and Board reads.
+It locates the current installed package after updates. This app setting and the wake watcher model policy apply to
 different execution paths.
 
 ## Development & Verification
