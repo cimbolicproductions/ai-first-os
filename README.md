@@ -88,10 +88,12 @@ without probing models or contacting recipients. `dispatcher.mode: "off"` disabl
 
 To enable live pickup, add the following to the private profile and restart the daemon.
 The legacy bridge and any other automated board consumers must be out of service before
-live pickup. The dispatcher claims jobs in the profile's local SQLite database. It reads
-one paged snapshot of Tasks columns A–J per poll and leaves the sheet cells as received.
-The direct reader expects ID, Task, To, Status, Latest note, Order, From, Updated, Created, and Spec file.
-Put dispatch holds and standing instructions in the task text, status, or Latest note for this layout.
+live pickup. The dispatcher claims jobs in the profile's local SQLite database and reads one
+paged snapshot per poll. Direct dispatch reads require a Tasks grid with exactly columns A–J
+and these headers: ID, Task, To, Status, Latest note, Order, From, Updated, Created, and Spec file.
+Codex MCP reads the full legacy layout when the grid has a different width so the dispatcher can
+check any extra columns for holds and project exclusions. Put holds and standing instructions
+in the task text, status, or Latest note on the ten-column layout.
 
 ```json
 {

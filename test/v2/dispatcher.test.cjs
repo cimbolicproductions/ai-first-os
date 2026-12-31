@@ -96,6 +96,36 @@ test("shadow records eligible rows and skips held, standing, recurring, referenc
   assert.deepEqual(f.reopen().dispatcher.status().lastPoll, state.lastPoll);
 });
 
+test("shadow uses a full paged fallback when a canonical Tasks header has additional dispatch columns", async t => {
+  const boardId = "fixture-board";
+  const metadata = { sheets: [{ properties: { title: "Tasks", gridProperties: { rowCount: 501, columnCount: 12 } } }] };
+  const first = [
+    ["ID", "Task", "To", "Status", "Latest note", "Order", "From", "Updated", "Created", "Spec file", "Dispatch", "Project"],
+    ["P1", "Review the release", "Gemini", "Open", "", "1", "", "", "", "", "manual"],
+    ["P2", "Review a draft", "Gemini", "Open", "", "2", "", "", "", "", "", ["Rent", "Washers"].join("")],
+  ];
+  const last = [["P3", "Review docs", "Gemini", "Open"]];
+  let directMetadataReads = 0;
+  const directSheets = { forBoard: () => ({
+    async getMetadata() { directMetadataReads++; return metadata; },
+    async readRange(_tab, range) { return (range.startsWith("A501:") ? last : first).map(row => row.slice(0, 10)); },
+  }) };
+  const ranges = [];
+  const callGoogleDrive = async (tool, args) => {
+    if (tool === "get_spreadsheet_metadata") return metadata;
+    assert.equal(tool, "get_spreadsheet_range");
+    ranges.push(args.range);
+    return { values: args.range === "A1:L500" ? first : last };
+  };
+  const f = fixture(t, [], { mode: "shadow", readBoard: () => readDispatchBoard({ boardId, directSheets, callGoogleDrive }) });
+  const { dispatcher } = f.up;
+  await Promise.all([dispatcher.tick(), dispatcher.tick()]);
+  assert.deepEqual(dispatcher.status().lastPoll.decisions.map(item => item.reason), ["held", "excluded_project", "would_dispatch"]);
+  assert.equal(directMetadataReads, 1);
+  assert.deepEqual(ranges, ["A1:L500", "A501:L501"]);
+  assert.deepEqual([f.checks.length, f.launches.length, dispatcher.status().jobs.length], [0, 0, 0]);
+});
+
 test("coalesced ticks read one Tasks snapshot for discovery and each live dispatch cycle", async t => {
   const board = [
     ["ID", "Task", "To", "Status", "Latest note", "Order", "From", "Updated", "Created", "Spec file"],
@@ -110,7 +140,7 @@ test("coalesced ticks read one Tasks snapshot for discovery and each live dispat
     return {
       async getMetadata() {
         snapshots++;
-        return { sheets: [{ properties: { title: "Tasks", gridProperties: { rowCount: 4, columnCount: 26 } } }] };
+        return { sheets: [{ properties: { title: "Tasks", gridProperties: { rowCount: 4, columnCount: 10 } } }] };
       },
       async readRange(tab, range) {
         assert.equal(tab, "Tasks");

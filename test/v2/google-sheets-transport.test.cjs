@@ -13,7 +13,7 @@ const boardId = "fixture-board";
 const credential = { type: "authorized_user", client_id: "fixture-id", client_secret: "fixture-secret", refresh_token: "fixture-refresh" };
 const header = ["ID", "Task", "To", "Status", "Latest note", "Order", "From", "Updated", "Created", "Spec file"];
 const task = ["P7", "Verify payload", "Codex", "Open", "Line one\nLine two", 3, "Juno", "", "", "plan.md"];
-const tab = (title, rowCount, columnCount = 40) => ({ properties: { title, gridProperties: { rowCount, columnCount } } });
+const tab = (title, rowCount, columnCount = 10) => ({ properties: { title, gridProperties: { rowCount, columnCount } } });
 const metadata = rowCount => ({ sheets: [tab("Tasks", rowCount)] });
 const values = (range, rows) => Response.json({ range, ...(rows ? { values: rows } : {}) });
 const noMcp = () => assert.fail("Unexpected Codex MCP call");
@@ -71,17 +71,19 @@ test("direct Tasks reads project A–J, page past empty ranges, and reuse the OA
   assert.deepEqual(f.tokenRequests.map(body => body.get("grant_type")), ["refresh_token"]);
 });
 
-test("a direct task lookup preserves the active and archived row search", async () => {
+test("a direct task lookup searches the archive past row 2000 within columns A-J", async () => {
   const f = fakeGoogle(url => {
-    if (!url.pathname.includes("/values/")) return Response.json({ sheets: [tab("Tasks", 2), tab("Done", 2, 4)] });
+    if (!url.pathname.includes("/values/")) return Response.json({ sheets: [tab("Tasks", 2), tab("Done", 2001, 26)] });
     const range = decodeURIComponent(url.pathname.split("/values/")[1]);
     if (range === "'Tasks'!A1:J2") return values(range, [header, task]);
-    if (range === "'Done'!A1:D1") return values(range, [["Status", "Task", "ID", "To"]]);
-    if (range === "'Done'!C2:C2") return values(range, [["P8"]]);
-    assert.equal(range, "'Done'!A2:D2");
-    return values(range, [["Done", "Archived work", "P8", "Codex"]]);
+    if (range === "'Done'!A1:J500") return values(range, [["Status", "Task", "ID", "To"]]);
+    if (range === "'Done'!A2001:J2001") return values(range, [["Done", "Archived work", "P8", "Codex"]]);
+    return values(range);
   });
   assert.match(await readBoardTask({ boardId, directSheets: f.directSheets, callGoogleDrive: noMcp, taskId: "P8" }), /Done.*\nArchived work/);
+  assert.deepEqual(f.requests.filter(url => url.pathname.includes("/values/")).map(url => decodeURIComponent(url.pathname.split("/values/")[1])), [
+    "'Tasks'!A1:J2", "'Done'!A1:J500", "'Done'!A501:J1000", "'Done'!A1001:J1500", "'Done'!A1501:J2000", "'Done'!A2001:J2001",
+  ]);
 });
 
 test("rate limits, quota errors and transient transport errors back off on the same page", async () => {
@@ -127,6 +129,16 @@ test("a usable direct connection with an invalid Tasks header fails closed", asy
   const f = fakeGoogle(url => url.pathname.includes("/values/")
     ? values("'Tasks'!A1:J2", [header.slice(0, -1), task]) : Response.json(metadata(2)));
   await assert.rejects(readDispatchBoard({ boardId, directSheets: f.directSheets, callGoogleDrive: noMcp }), { code: "BOARD_HEADERS_MISSING" });
+  assert.deepEqual(f.delays, []);
+});
+
+test("a direct access error omits the upstream response and credential details", async () => {
+  const f = fakeGoogle(() => Response.json({ error: { message: "Synthetic credential detail" } }, { status: 403 }));
+  await assert.rejects(f.directSheets.forBoard(boardId).getMetadata(), error => {
+    assert.deepEqual({ ...error }, { code: "GOOGLE_SHEETS_UNAVAILABLE", status: 403 });
+    assert.equal(error.message, "Direct Google Sheets access is unavailable.");
+    return true;
+  });
   assert.deepEqual(f.delays, []);
 });
 
