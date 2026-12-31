@@ -16,6 +16,7 @@ function bridgeFixture(t, { waiting = 0, startFailure = false } = {}) {
   const queueDir = path.join(root, "queue");
   const stateDir = path.join(root, "state");
   const logPath = path.join(root, "watcher.log");
+  const watcherConfigPath = path.join(root, "watcher.json");
   const taskName = "Example wake watcher";
   fs.mkdirSync(queueDir);
   fs.mkdirSync(stateDir);
@@ -23,7 +24,7 @@ function bridgeFixture(t, { waiting = 0, startFailure = false } = {}) {
     fs.writeFileSync(path.join(queueDir, "20000101T000000000Z-P" + i + ".wake"), "P" + i);
   }
   const started = [];
-  const bridge = createBoardWakeBridge({ queueDir, stateDir, logPath, taskName }, {
+  const bridge = createBoardWakeBridge({ queueDir, stateDir, logPath, taskName, watcherConfigPath }, {
     platform: "win32",
     isProcessAlive: pid => pid === 123,
     pollMs: 2,
@@ -39,7 +40,7 @@ function bridgeFixture(t, { waiting = 0, startFailure = false } = {}) {
       if (waiting) fs.unlinkSync(path.join(queueDir, "20000101T000000000Z-P1.wake"));
     },
   });
-  return { root, queueDir, stateDir, taskName, bridge, started };
+  return { root, queueDir, stateDir, taskName, watcherConfigPath, bridge, started };
 }
 
 test("Resume clears the stop marker and confirms the same watcher freed a full slot", async t => {
@@ -115,8 +116,8 @@ test("A failed route, changed owner, or full queue publishes no wake", async t =
   assert.equal(fs.readdirSync(queueDir).length, 5);
 });
 
-test("Desktop Board reads unfinished live rows and cannot be operated by a phone token", async t => {
-  const { root, bridge, queueDir } = bridgeFixture(t);
+test("Desktop Board checks the watcher's model before publishing a wake and refuses phone writes", async t => {
+  const { root, bridge, queueDir, stateDir, watcherConfigPath } = bridgeFixture(t);
   const profileDir = path.join(root, "profile");
   saveProfile({
     projectRoots: [],
@@ -136,12 +137,17 @@ test("Desktop Board reads unfinished live rows and cannot be operated by a phone
       ["P23", "Approval required", "Juno", "Waiting on Dom", "Owner projects"],
     ],
   };
+  let signedIn = false;
   const daemon = createDaemon({
     profileDir,
     dbPath: ":memory:",
     wakeBridge: bridge,
     vault: { get: () => "phone-test-token", set() {} },
     detect: () => [],
+    preflight: { check(input) {
+      assert.deepEqual(input, { provider: "claude", taskId: "P17", modelId: "claude-opus-fixture", effort: "xhigh" });
+      return signedIn ? { ok: true } : { ok: false, code: "AUTH_REQUIRED", message: "Sign in to Claude." };
+    } },
     async callGoogleDrive(tool, args) {
       assert.equal(args.spreadsheet_id, "test-board");
       if (tool === "get_spreadsheet_metadata") {
@@ -167,6 +173,13 @@ test("Desktop Board reads unfinished live rows and cannot be operated by a phone
   assert.equal((await post("P17", { authorization: "Bearer phone-test-token" })).status, 403);
   assert.equal((await post("P17", { origin: "https://another.example" })).status, 403);
   assert.equal((await (await post("P20")).json()).code, "WAKE_TASK_UNAVAILABLE");
+  assert.equal((await (await post("P17")).json()).code, "WAKE_MODEL_UNVERIFIED");
+  fs.writeFileSync(watcherConfigPath, JSON.stringify({ queueDir, stateDir, policy: { workerModels: {
+    Claude: { model: "claude-opus-fixture", effort: "xhigh" },
+  } } }));
+  assert.equal((await (await post("P17")).json()).code, "AUTH_REQUIRED");
+  assert.deepEqual(fs.readdirSync(queueDir), []);
+  signedIn = true;
   assert.equal((await (await post("P17")).json()).result, "QUEUED");
   assert.equal(fs.readdirSync(queueDir).length, 1);
 });
