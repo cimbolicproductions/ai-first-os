@@ -97,6 +97,28 @@ test("checks active and archived IDs exactly and reports missing or duplicate ID
   assert.match(await lookup("P14"), /2 entries for P14[\s\S]*Needs approval[\s\S]*Different archived item/);
 });
 
+test("MCP lookup reads the completion fields from the Done tab", async () => {
+  const { callGoogleDrive } = boardFixture();
+  const done = {
+    "A1:N1": [["ID", "Task", "To", "Status", "Latest note", "Order", "From", "Updated", "Created", "Spec file",
+      "What was asked", "What was completed", "Done by", "Completed in CT"]],
+    "A2:A2": [["P188"]],
+    "A2:N2": [["P188", "Archive this work", "Codex", "Canceled", "", "", "", "", "", "",
+      "Review the draft", "Draft withdrawn", "Owner", "12/30/2026, 08:04:05 PM CST"]],
+  };
+  const answer = await readBoardTask({ boardId: "board-fixture", taskId: "P188", async callGoogleDrive(tool, args) {
+    if (tool === "get_spreadsheet_metadata") {
+      const meta = await callGoogleDrive(tool, args);
+      meta.sheets.push({ properties: { title: "Done", gridProperties: { rowCount: 2, columnCount: 14 } } });
+      return meta;
+    }
+    if (args.sheet_name === "Tasks") return callGoogleDrive(tool, args);
+    assert.ok(Object.hasOwn(done, args.range), args.range);
+    return { values: done[args.range] };
+  } });
+  assert.match(answer, /Canceled[\s\S]*Review the draft[\s\S]*Draft withdrawn[\s\S]*Owner[\s\S]*CST/);
+});
+
 test("answers a waiting-on-me follow-up in a completed board thread, without launching an agent", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aios-board-followup-"));
   const store = createStore({ dbPath: ":memory:" });

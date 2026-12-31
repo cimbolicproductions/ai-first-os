@@ -13,7 +13,7 @@ const { createDispatchQueue, chicagoDay } = require("../../lib/v2/dispatcher-sto
 const { runLocalDispatch } = require("../../lib/v2/dispatcher-worker.cjs");
 const { createDaemon } = require("../../lib/v2/daemon.cjs");
 const { saveProfile } = require("../../lib/v2/profile.cjs");
-const { readDispatchBoard, writeDispatchFailure, writeDispatchBadHandoffs } = require("../../lib/v2/board-status.cjs");
+const { readDispatchBoard } = require("../../lib/v2/board-status.cjs");
 
 const handoff = {
   project: "Example project",
@@ -36,7 +36,7 @@ async function discoverAndDispatch(dispatcher) {
   await dispatcher.tick();
 }
 
-function fixture(t, tasks, { mode = "live", preflight, launch, isAlive = () => false, readBoard, writeBoardFailure, writeBoardBadHandoffs } = {}) {
+function fixture(t, tasks, { mode = "live", preflight, launch, isAlive = () => false, readBoard } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aios-dispatch-test-"));
   const dbPath = path.join(dir, "os.db");
   let at = Date.parse("2026-11-01T05:05:00Z");
@@ -56,7 +56,7 @@ function fixture(t, tasks, { mode = "live", preflight, launch, isAlive = () => f
     const queue = createDispatchQueue(store.db, now);
     const dispatcher = createDispatcher({
       store, getProfile: () => profile, boardId: "fixture-board",
-      readBoard: readBoard || (async () => ({ tasks, limited: false })), writeBoardFailure, writeBoardBadHandoffs, now,
+      readBoard: readBoard || (async () => ({ tasks, limited: false })), now,
       preflight: { check: async details => {
         checks.push(details);
         return preflight ? preflight(details) : { ok: true, workerPath: "fake-worker" };
@@ -82,7 +82,182 @@ function fixture(t, tasks, { mode = "live", preflight, launch, isAlive = () => f
   return { get up() { return up; }, profile, dbPath, workspace, checks, launches, reopen, jump: ms => { at += ms; }, now };
 }
 
-function fakeFailureBoard({ beforeRowRead, onWrite } = {}) {
+function realLayoutBoard(rows, { onWrite, extraColumns = [] } = {}) {
+  const headers = ["ID", "Task", "To", "Status", "Latest note", "Order", "From", "Updated", "Created", "Spec file"];
+  const tabs = {
+    Tasks: { sheetId: 14, cells: [[...headers, ...extraColumns], ...rows] },
+    Done: { sheetId: 15, cells: [[...headers, "What was asked", "What was completed", "Done by", "Completed in CT"]] },
+  };
+  const writes = [];
+  const boardId = "fixture-board";
+  function readRange({ sheet_name, range }) {
+    const [, start, last, end] = /^A(\d+):([A-Z])(\d+)$/.exec(range);
+    return { values: tabs[sheet_name].cells.slice(Number(start) - 1, Number(end))
+      .map(row => row.slice(0, last.charCodeAt(0) - 64)) };
+  }
+  async function callGoogleDrive(tool, args) {
+    assert.equal(args.spreadsheet_id, boardId);
+    if (tool === "get_spreadsheet_metadata") return { sheets: Object.entries(tabs).map(([title, { sheetId, cells }]) => ({
+      properties: { title, sheetId, gridProperties: { rowCount: cells.length, columnCount: cells[0].length } },
+    })) };
+    if (tool === "get_spreadsheet_range") return readRange(args);
+    if (tool === "get_spreadsheet_ranges") {
+      return { valueRanges: args.ranges.map(readRange) };
+    }
+    assert.equal(tool, "batch_update_spreadsheet");
+    writes.push(args.requests);
+    onWrite?.();
+    // Simulate the old batch so a write after the reorder can actually lose the protected row.
+    const [{ appendCells }, ...deletes] = args.requests;
+    assert.equal(appendCells.sheetId, 15);
+    assert.equal(appendCells.fields, "userEnteredValue");
+    assert.equal(appendCells.rows.length, deletes.length);
+    for (const { values } of appendCells.rows) tabs.Done.cells.push(values.map(({ userEnteredValue }) =>
+      userEnteredValue.stringValue ?? userEnteredValue.numberValue ?? userEnteredValue.boolValue));
+    for (const { deleteDimension: { range } } of deletes) {
+      assert.deepEqual({ ...range, startIndex: undefined, endIndex: undefined },
+        { sheetId: 14, dimension: "ROWS", startIndex: undefined, endIndex: undefined });
+      assert.equal(range.endIndex, range.startIndex + 1);
+      tabs.Tasks.cells.splice(range.startIndex, 1);
+    }
+    return {};
+  }
+  const board = { boardId, callGoogleDrive };
+  return { ...board, tabs, writes, readBoard: options => readDispatchBoard({ ...board, ...options }) };
+}
+
+test("default shadow validates A-J handoffs with title markers, aliases, From and implicit criteria", async t => {
+  const board = realLayoutBoard([
+    ["P1", "Project: sample-3.0 (sample.test). URGENT Spec A: Return a list of regressions.", "Gemini", "Open", "", 1, "Owner"],
+    ["P271", "Client | Review and revise the report. Return the revision here for Codex QA. [Project: example-site]", "Codex", "Open", "", 2, "Juno", "", "", "plan.md"],
+    ["P3", "Project: sample-3.0. Review the report. [Project: other-site]", "Gemini", "Open", "Spec: List errors.", 3, "Owner"],
+    ["P4", "Project: sample-3.0; [Project: example-site] Review the report.", "Gemini", "Open", "Spec: List errors.\nResult recipient: QA", 4, "Owner"],
+    ["P5", "Review the report and list errors.", "Gemini", "Open", "Project: example-site", 5, "Owner"],
+    ["P6", "", "Gemini", "Open", "Project: example-site", 6, "Owner", "", "", "plan.md"],
+    ["P7", "Project: sample-3.0", "Gemini", "Done", "Review delivered.", 7, "Owner"],
+    ["P8", "Project: sample-3.0\nRevision", "Gemini", "Open", "", 8, "Owner", "", "", "plan.md"],
+    ["P9", "Revision [Project: sample-3.0]", "Gemini", "Open", "Spec: List errors.", 9, "Owner"],
+  ]);
+  const f = fixture(t, [], board);
+  delete f.profile.dispatcher.mode;
+  f.profile.projects[0].aliases = ["sample-3.0", "example-site"];
+  f.profile.projects.push({ name: "Other", aliases: ["other-site"], path: f.workspace });
+  fs.writeFileSync(path.join(f.workspace, "plan.md"), "Return the edited report for QA.");
+  const { tasks } = await board.readBoard({});
+  assert.equal(tasks[0].project, "sample-3.0");
+  assert.equal(tasks[1].project, "example-site");
+  assert.equal(tasks[1].from, "Juno");
+  assert.equal(tasks[1].resultRecipient, "Juno");
+  assert.equal(tasks[3].resultRecipient, "QA");
+  assert.equal(tasks[6].project, "sample-3.0");
+  await discoverAndDispatch(f.up.dispatcher);
+  const { mode, lastPoll, jobs, starts } = f.up.dispatcher.status();
+  assert.equal(mode, "shadow");
+  assert.deepEqual(lastPoll.decisions.map(({ id, reason, validationErrors }) => [id, reason, validationErrors]), [
+    ["P1", "would_dispatch", undefined], ["P271", "would_dispatch", undefined], ["P3", "bad_handoff", ["ambiguous_project"]],
+    ["P4", "would_dispatch", undefined], ["P5", "bad_handoff", ["missing_spec"]], ["P6", "missing_task", undefined],
+    ["P7", "not_open", undefined], ["P8", "would_dispatch", undefined], ["P9", "would_dispatch", undefined],
+  ]);
+  assert.deepEqual([jobs.length, starts, f.checks.length, f.launches.length, board.writes.length], [0, 0, 0, 0, 0]);
+  assert.deepEqual(lastPoll.terminalRows, []);
+});
+
+test("empty task headings do not supply a spec or acceptance criteria", async t => {
+  const board = realLayoutBoard([
+    ["P1", "Project: main.\nSpec:\nResult recipient: QA", "Codex", "Open", "", 1, "Owner"],
+    ["P2", "Project: main.\nAcceptance criteria:", "Codex", "Open", "", 2, "Owner", "", "", "plan.md"],
+    ["P3", "Project: main. URGENT Spec A:\nReturn the edited report.\nResult recipient: QA", "Codex", "Open", "", 3, "Owner"],
+  ]);
+  const f = fixture(t, [], { ...board, mode: "shadow" });
+  f.profile.projects[0].aliases = ["main"];
+  fs.writeFileSync(path.join(f.workspace, "plan.md"), "Return the edited report for QA.");
+
+  const { tasks } = await board.readBoard({});
+  assert.deepEqual(tasks.map(task => task.specText), [undefined, undefined, "Return the edited report."]);
+  await f.up.dispatcher.tick();
+  assert.deepEqual(f.up.dispatcher.status().lastPoll.decisions.map(({ reason, validationErrors }) => [reason, validationErrors]), [
+    ["bad_handoff", ["missing_spec", "missing_acceptance_criteria"]],
+    ["bad_handoff", ["missing_acceptance_criteria"]],
+    ["would_dispatch", undefined],
+  ]);
+});
+
+test("project fields cannot hide conflicting, protected, held or trial handoffs", async t => {
+  const board = realLayoutBoard([
+    ["P1", "Project: main. Review notes. [Project: other]", "Gemini", "Open", "Spec: Review notes.", 1, "Owner", "", "", "", "main"],
+    ["P2", "Project: main. Review notes. [Project: protected-alias]", "Gemini", "Done", "Finished.", 2, "Owner", "", "", "", "main"],
+    ["P3", "Project: main. Hold until the report arrives.", "Gemini", "Open", "Spec: Review notes.", 3, "Owner"],
+    ["P4", "Project: main. Trial: Review notes.", "Gemini", "Open", "Spec: Review notes.", 4, "Owner"],
+    ["P5", "Project: main. Review notes.", "Gemini", "Open", "Project: other\nSpec: Review notes.", 5, "Owner"],
+    ["P6", "Project: main.\nResult recipient: Owner", "Gemini", "Open", "Spec: Review notes.", 6, "Owner"],
+    ["P7", "Project: main. Revision", "Gemini", "Open", "", 7, "Owner", "", "", "empty.md"],
+  ], { extraColumns: ["Project"] });
+  const f = fixture(t, [], { ...board, mode: "shadow" });
+  f.profile.projects[0].aliases = ["main"];
+  f.profile.projects.push({ name: "Other", path: f.workspace },
+    { name: ["Rent", "Washers", "SA"].join(""), aliases: ["protected-alias"], path: f.workspace });
+  fs.writeFileSync(path.join(f.workspace, "empty.md"), "");
+  await f.up.dispatcher.tick();
+  const { lastPoll } = f.up.dispatcher.status();
+  assert.deepEqual(lastPoll.decisions.map(({ id, reason }) => [id, reason]), [
+    ["P1", "bad_handoff"], ["P2", "excluded_project"], ["P3", "held"],
+    ["P5", "bad_handoff"], ["P6", "bad_handoff"], ["P7", "bad_handoff"],
+  ]);
+  assert.deepEqual(lastPoll.backlog.map(({ id, reason }) => [id, reason]), [["P4", "trial"]]);
+  assert.deepEqual(lastPoll.decisions[0].validationErrors, ["ambiguous_project"]);
+  assert.deepEqual(lastPoll.decisions[3].validationErrors, ["ambiguous_project"]);
+  assert.deepEqual(board.writes, []);
+});
+
+test("live records terminal rows locally across restart and leaves Tasks and Done intact", async t => {
+  const protectedName = ["Rent", "Washers", "SA"].join("");
+  const completed = ["P1", "Review the report", "Codex", "Completed", "Sent the revised report.", 1, "Owner", "Dec 31", "Dec 30", "plan.md"];
+  const canceled = ["P2", "Review the old report", "Claude", "Cancelled", "The report was superseded.", 2, "Owner"];
+  const protectedRow = ["P3", `Review report [Project: ${protectedName}]`, "Codex", "Done"];
+  const protectedAlias = ["P4", "Project: protected-alias. Update report.", "Codex", "Canceled"];
+  const open = ["P5", "Remain open", "Juno", "Waiting on Dom"];
+  const board = realLayoutBoard([completed, protectedRow, canceled, protectedAlias, open]);
+  const earlierRecord = ["P1", "Earlier report", "Claude", "Done"];
+  board.tabs.Done.cells.push(earlierRecord);
+  const f = fixture(t, [], board);
+  f.profile.projects.push({ name: protectedName, aliases: ["protected-alias"], path: f.workspace });
+  await f.up.dispatcher.tick();
+  const terminalRows = [completed, canceled, protectedRow, protectedAlias].map(([id, , , status]) => ({
+    id, status, reason: "archive_disabled_no_identity_checked_delete",
+  }));
+  assert.deepEqual(f.up.dispatcher.status().lastPoll.terminalRows, terminalRows);
+  const { dispatcher } = f.reopen();
+  assert.deepEqual(dispatcher.status().lastPoll.terminalRows, terminalRows);
+  await dispatcher.tick();
+  assert.deepEqual(dispatcher.status().lastPoll.terminalRows, terminalRows);
+  assert.deepEqual(board.tabs.Tasks.cells.slice(1), [completed, protectedRow, canceled, protectedAlias, open]);
+  assert.deepEqual(board.tabs.Done.cells.slice(1), [earlierRecord]);
+  assert.deepEqual(board.writes, []);
+  assert.equal(f.launches.length, 0);
+});
+
+test("a reorder after verification cannot cause a positional delete of a protected Tasks row", async t => {
+  const completed = ["P1", "Review report", "Claude", "Done"];
+  const protectedRow = ["P2", `Review ${["Rent", "Washers", "SA"].join("")}`, "Claude", "Done"];
+  const board = realLayoutBoard([completed, protectedRow], { onWrite: reorder });
+  function reorder() {
+    const rows = board.tabs.Tasks.cells;
+    [rows[1], rows[2]] = [rows[2], rows[1]];
+  }
+  const f = fixture(t, [], { ...board, async readBoard(options) {
+    const snapshot = await board.readBoard(options);
+    assert.equal(snapshot.tasks[0].id, "P1");
+    reorder();
+    return snapshot;
+  } });
+  await f.up.dispatcher.tick();
+  assert.ok(board.tabs.Tasks.cells.includes(protectedRow), "The protected row must survive the reorder");
+  assert.deepEqual(board.writes, [], "No batch may delete Tasks rows or append to Done");
+  assert.deepEqual(board.tabs.Tasks.cells.slice(1), [protectedRow, completed]);
+  assert.deepEqual(board.tabs.Done.cells.slice(1), []);
+});
+
+function legacyLayoutBoard() {
   const rows = [
     ["ID", "Latest note", "Task", "To", "Status", "Order", "Project", "Notes"],
     ["P84", "Owner's original note.", "Review item 84", "Gemini", "Open", "84", "", `Review context.\n${handoffNote}`],
@@ -97,25 +272,13 @@ function fakeFailureBoard({ beforeRowRead, onWrite } = {}) {
     if (tool === "get_spreadsheet_range") {
       const [, start, end] = /^A(\d+):H(\d+)$/.exec(args.range);
       assert.equal(args.sheet_name, "Tasks");
-      if (start !== "1") beforeRowRead?.(rows);
       return { values: rows.slice(Number(start) - 1, Number(end)).map(row => [...row]) };
     }
-    assert.equal(tool, "batch_update_spreadsheet");
-    assert.equal(args.requests.length, 1);
-    const { updateCells } = args.requests[0];
-    assert.deepEqual(updateCells.range, { sheetId: 14, startRowIndex: 1, endRowIndex: 2, startColumnIndex: 1, endColumnIndex: 2 });
-    assert.equal(updateCells.fields, "userEnteredValue");
-    const { stringValue } = updateCells.rows[0].values[0].userEnteredValue;
-    writes.push(stringValue);
-    const apply = () => { rows[1][1] = stringValue; };
-    if (onWrite) await onWrite(apply);
-    else apply();
-    return {};
+    writes.push({ tool, args });
+    assert.fail(`Unexpected board call: ${tool}`);
   }
   return { rows, writes,
     readBoard: options => readDispatchBoard({ boardId, callGoogleDrive, ...options }),
-    writeBoardFailure: options => writeDispatchFailure({ boardId, callGoogleDrive, ...options }),
-    writeBoardBadHandoffs: options => writeDispatchBadHandoffs({ boardId, callGoogleDrive, ...options }),
   };
 }
 
@@ -164,28 +327,25 @@ for (const [label, overrides, error] of [
   ["missing project", { project: "" }, "missing_project"],
   ["unmapped project", { project: "Unknown project" }, "unmapped_project"],
   ["missing spec", { specText: "  " }, "missing_spec"],
-  ["missing acceptance criteria", { acceptanceCriteria: "" }, "missing_acceptance_criteria"],
-  ["placeholder acceptance criteria", { acceptanceCriteria: "TBD" }, "missing_acceptance_criteria"],
+  ["missing acceptance criteria", { title: "Review", specText: "", acceptanceCriteria: "" }, ["missing_spec", "missing_acceptance_criteria"]],
+  ["placeholder acceptance criteria", { title: "Review", specText: "", acceptanceCriteria: "TBD" }, ["missing_spec", "missing_acceptance_criteria"]],
   ["missing result recipient", { resultRecipient: "" }, "missing_result_recipient"],
 ]) {
   test(`shadow marks a handoff with ${label} without writing the board`, async t => {
-    let writeCalls = 0;
-    const writer = () => { writeCalls++; };
-    const f = fixture(t, [row(1, overrides)], { mode: "shadow", writeBoardFailure: writer, writeBoardBadHandoffs: writer });
+    const f = fixture(t, [row(1, overrides)], { mode: "shadow" });
     await f.up.dispatcher.tick();
     const { lastPoll, jobs, starts } = f.up.dispatcher.status();
     const [decision] = lastPoll.decisions;
     assert.equal(decision.reason, "bad_handoff");
-    assert.deepEqual(decision.validationErrors, [error]);
+    assert.deepEqual(decision.validationErrors, [error].flat());
     assert.deepEqual(lastPoll.failureReports, []);
-    assert.deepEqual([jobs.length, starts, f.checks.length, f.launches.length, writeCalls], [0, 0, 0, 0, 0]);
+    assert.deepEqual([jobs.length, starts, f.checks.length, f.launches.length], [0, 0, 0, 0]);
   });
 }
 
 test("live marks an unavailable workspace on its first poll and can pick it up once repaired", async t => {
   const task = row(1, { specText: "", specFile: "plan.md", assignee: "Gemini/Antigravity" });
-  let writes = 0;
-  const f = fixture(t, [task], { writeBoardFailure: () => { writes++; } });
+  const f = fixture(t, [task]);
   const { dispatcher } = f.up;
   const badPath = path.join(f.workspace, "missing");
   f.profile.projects[0].path = badPath;
@@ -203,7 +363,6 @@ test("live marks an unavailable workspace on its first poll and can pick it up o
   await discoverAndDispatch(dispatcher);
   assert.equal(dispatcher.status().lastPoll.decisions[0].reason, "worker_handoff");
   assert.equal(f.checks[0].cwd, f.workspace);
-  assert.equal(writes, 0);
 });
 
 test("spec file must be a real file in the mapped workspace even when inline text is present", async t => {
@@ -239,81 +398,30 @@ test("a spec removed during preflight is marked bad before a worker can start", 
   assert.deepEqual([f.checks.length, f.launches.length, f.up.dispatcher.status().slotsUsed], [1, 0, 0]);
 });
 
-test("live adds one validation note, preserves the row, and dispatches after repair", async t => {
-  const board = fakeFailureBoard();
-  board.rows[1][7] = handoffNote.replace(`Acceptance criteria: ${handoff.acceptanceCriteria}\n`, "");
+test("live reports an invalid handoff locally, preserves the row, and dispatches after repair", async t => {
+  const board = legacyLayoutBoard();
+  board.rows[1][7] = handoffNote.replace(`Spec: ${handoff.specText}\n`, "");
   const before = [...board.rows[1]];
   const f = fixture(t, [], board);
   await f.up.dispatcher.tick();
   const { lastPoll, jobs, starts } = f.up.dispatcher.status();
   assert.equal(lastPoll.decisions[0].reason, "bad_handoff");
-  assert.deepEqual(lastPoll.validationWriteErrors, []);
+  assert.deepEqual(lastPoll.decisions[0].validationErrors, ["missing_spec"]);
   assert.deepEqual([jobs.length, starts, f.checks.length, f.launches.length], [0, 0, 0, 0]);
-  const expected = [...before];
-  expected[1] += "\n\nAI-first OS bad_handoff: missing_acceptance_criteria";
-  assert.deepEqual(board.rows[1], expected);
+  assert.deepEqual(board.rows[1], before);
   await f.reopen().dispatcher.tick();
-  assert.deepEqual(board.writes, [expected[1]]);
   board.rows[1][7] = handoffNote;
   await discoverAndDispatch(f.up.dispatcher);
   assert.equal(f.up.dispatcher.status().starts, 1);
-});
-
-test("validation writes skip protected, changed, duplicated, and no-longer-live rows", async t => {
-  const protectedName = ["Rent", "Washers"].join("");
-  for (const change of ["protected", "protected alias", "became protected", "repaired", "duplicate", "shadow", "trial", "reference"]) {
-    const board = fakeFailureBoard({ beforeRowRead: rows => {
-      if (change === "became protected") rows[1][6] = protectedName;
-      if (change === "repaired") rows[1][7] = handoffNote;
-      if (change === "shadow") f.profile.dispatcher.mode = "shadow";
-    } });
-    board.rows[1][7] = "";
-    if (change === "protected") board.rows[1][6] = protectedName;
-    if (change === "duplicate") board.rows.push([...board.rows[1]]);
-    if (change === "trial") board.rows[1][2] = "Trial: Review";
-    if (change === "reference") board.rows[1][0] = "P367";
-    const f = fixture(t, [], board);
-    if (change === "protected alias") {
-      board.rows[1][6] = handoff.project;
-      f.profile.projects[0].repo = protectedName;
-    }
-    await f.up.dispatcher.tick();
-    assert.deepEqual(board.writes, [], change);
-    const { decisions, backlog, validationWriteErrors } = f.up.dispatcher.status().lastPoll;
-    if (change === "trial" || change === "reference") assert.equal(backlog.length, 1, change);
-    if (["became protected", "repaired", "shadow"].includes(change)) {
-      assert.equal(decisions[0].reason, "bad_handoff", change);
-      assert.equal(validationWriteErrors[0]?.code, "BOARD_ROW_UNAVAILABLE", change);
-    }
-  }
-});
-
-test("an ambiguous validation write is logged and a recovered mark is deduplicated on readback", async t => {
-  const board = fakeFailureBoard({ onWrite(apply) {
-    apply();
-    throw Object.assign(new Error("Board response did not arrive."), { code: "SHEET_TIMEOUT" });
-  } });
-  board.rows[1][7] = "";
-  const f = fixture(t, [], board);
-  await f.up.dispatcher.tick();
-  assert.deepEqual(f.up.dispatcher.status().lastPoll.validationWriteErrors, [{ id: "P84", code: "SHEET_TIMEOUT" }]);
-  const { dispatcher } = f.reopen();
-  await dispatcher.tick();
-  assert.deepEqual(dispatcher.status().lastPoll.validationWriteErrors, []);
-  assert.equal(board.writes.length, 1);
+  assert.deepEqual(board.writes, []);
 });
 
 test("local dispatch and Juno acceptance recheck validation after discovery", async t => {
   const tasks = [row(1), row(2, { assignee: "Juno" })];
-  const marks = [];
   const f = fixture(t, tasks, {
     preflight() {
-      tasks[0].acceptanceCriteria = "";
+      tasks[0].specText = "";
       return { ok: true, workerPath: "fake-worker" };
-    },
-    writeBoardBadHandoffs({ reports }) {
-      marks.push(reports.map(({ task }) => task.id));
-      return [];
     },
   });
   const { dispatcher } = f.up;
@@ -323,10 +431,9 @@ test("local dispatch and Juno acceptance recheck validation after discovery", as
   await assert.rejects(dispatcher.acceptJuno("P2", randomUUID()), { code: "DISPATCH_CONFLICT" });
   assert.deepEqual(dispatcher.status().lastPoll.decisions.find(item => item.id === "P2").validationErrors, ["missing_result_recipient"]);
   assert.deepEqual(dispatcher.junoWork().queued, []);
-  assert.deepEqual(marks, [["P2"]]);
   await dispatcher.tick();
   assert.deepEqual(dispatcher.status().lastPoll.decisions.map(item => item.validationErrors), [
-    ["missing_acceptance_criteria"], ["missing_result_recipient"],
+    ["missing_spec"], ["missing_result_recipient"],
   ]);
   assert.deepEqual(dispatcher.junoWork().queued, []);
   assert.equal(dispatcher.status().starts, 0);
@@ -564,7 +671,8 @@ test("registered worker exits before handoff exhaust the same retry budget", asy
 
 test("classified failures resume a saved checkpoint across restart and count each start", async t => {
   const prompts = [];
-  const board = fakeFailureBoard();
+  const board = legacyLayoutBoard();
+  const before = structuredClone(board.rows);
   const failureReason = "HTTP 503 from upstream.\nThe standing service returned an error.";
   const f = fixture(t, [], {
     ...board,
@@ -599,52 +707,32 @@ test("classified failures resume a saved checkpoint across restart and count eac
   assert.equal(failed.state, "failed");
   assert.equal(failed.reason, failureReason);
   assert.equal(dispatcher.status().lastPoll.decisions[0].failureReason, failed.reason);
-  assert.equal(board.writes.length, 3);
-  assert.ok(board.rows[1][1].startsWith("Owner's original note.\n\n"));
-  assert.equal(board.rows[1][1].split(failureReason).length, 4);
-  assert.equal(board.rows[1][4], "Open");
-  assert.equal(board.rows[1][7], `Review context.\n${handoffNote}`);
+  assert.deepEqual(dispatcher.status().lastPoll.failureReports, f.launches.map(runId => ({
+    id: "P84", runId, reason: failureReason, code: "BOARD_NOTE_WRITE_DISABLED_NO_IDENTITY_CHECK",
+  })));
+  assert.deepEqual(board.writes, []);
+  assert.deepEqual(board.rows, before);
 });
 
 test("pending failures survive a switch to shadow and a newly excluded row is never written", async t => {
   const name = ["Rent", "Washers"].join("");
-  const board = fakeFailureBoard({ beforeRowRead: rows => { rows[1][6] = name; } });
+  const board = legacyLayoutBoard();
   const f = fixture(t, [], { ...board, launch() { throw new Error("Worker process could not start."); } });
   await discoverAndDispatch(f.up.dispatcher);
   f.profile.dispatcher.mode = "shadow";
   const { dispatcher, queue } = f.reopen();
   await dispatcher.tick();
   assert.equal(queue.listFailures("fixture-board")[0].write_started_at, null);
-  assert.equal(board.rows[1][6], "", "Shadow must not reach the writer's fresh row read");
+  assert.deepEqual(dispatcher.status().lastPoll.failureReports, []);
+  board.rows[1][6] = name;
+  const before = structuredClone(board.rows);
   f.profile.dispatcher.mode = "live";
   await dispatcher.tick();
-  assert.equal(board.rows[1][6], name);
+  assert.deepEqual(board.rows, before);
   assert.deepEqual(board.writes, []);
-  assert.equal(dispatcher.status().lastPoll.failureReports[0].code, "BOARD_ROW_UNAVAILABLE");
+  assert.deepEqual(dispatcher.status().lastPoll.failureReports, []);
+  assert.equal(dispatcher.status().lastPoll.decisions[0].reason, "excluded_project");
   assert.equal(queue.listFailures("fixture-board")[0].write_started_at, null);
-});
-
-test("an ambiguous board write is only acknowledged by readback and is never blindly repeated", async t => {
-  for (const committed of [false, true]) {
-    const board = fakeFailureBoard({ onWrite(apply) {
-      if (committed) apply();
-      throw Object.assign(new Error("Board response did not arrive."), { code: "SHEET_TIMEOUT" });
-    } });
-    const f = fixture(t, [], { ...board, launch: ({ queue, runId }) => runLocalDispatch({
-      queue, runId, runner: async ({ onSpawn }) => {
-        onSpawn(456);
-        return { ok: false, failure: { kind: "error", reason: "Review failed at the final check." } };
-      },
-    }) });
-    await discoverAndDispatch(f.up.dispatcher);
-    await f.up.dispatcher.tick();
-    assert.equal(f.up.dispatcher.status().lastPoll.failureReports[0].code, "SHEET_TIMEOUT");
-    const { dispatcher, queue } = f.reopen();
-    await dispatcher.tick();
-    assert.equal(board.writes.length, 1);
-    assert.equal(queue.listFailures("fixture-board")[0].reported_at !== null, committed);
-    assert.equal(dispatcher.status().lastPoll.failureReports[0]?.code, committed ? undefined : "BOARD_WRITE_UNCONFIRMED");
-  }
 });
 
 test("a crashed claim with a recorded external action is held after both processes exit", async t => {
@@ -809,6 +897,51 @@ test("Juno can recover a previously accepted receipt while new starts are paused
   assert.equal(dispatcher.status().starts, 1);
 });
 
+test("starting the daemon in default shadow never invokes a board writer or worker preflight", async t => {
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "aios-dispatch-shadow-"));
+  t.after(() => fs.rmSync(profileDir, { recursive: true, force: true }));
+  const open = ["P1", "Project: Example project. Spec: Review the report.", "Gemini", "Open", "", 1, "Owner"];
+  const completed = ["P2", "Completed review", "Claude", "Completed"];
+  const canceled = ["P3", "Superseded review", "Codex", "Canceled"];
+  const invalid = ["P4", "Incomplete handoff", "Gemini", "Open"];
+  const board = realLayoutBoard([open, completed, canceled, invalid]);
+  saveProfile({
+    connectors: { sheetsSync: { boardId: board.boardId, enabled: true } },
+    dispatcher: { models: { antigravity: { modelId: "example-model" } } },
+    projects: [{ name: handoff.project, path: profileDir }],
+  }, { profileDir });
+  const calls = [];
+  let polls = 0;
+  let preflights = 0;
+  const daemon = createDaemon({
+    profileDir, dispatcherPollMs: 10,
+    vault: { get: () => "fixture-phone-token", set: () => assert.fail("Unexpected secret write") },
+    listModelsFn: async () => [],
+    preflight: { check() { preflights++; return { ok: true, workerPath: "fixture" }; } },
+    callGoogleDrive(tool, args) {
+      calls.push({ tool, args });
+      if (tool === "get_spreadsheet_range" && args.sheet_name === "Tasks") polls++;
+      return board.callGoogleDrive(tool, args);
+    },
+  });
+  try {
+    await daemon.start({ port: 0 });
+    for (let i = 0; i < 50 && polls < 3; i++) await wait(10);
+    await daemon.dispatcher.tick();
+    assert.ok(polls >= 3, "The daemon should exercise its automatic poller");
+    assert.deepEqual(await daemon.sheetSync.syncOnce(), { synced: false, reason: "BOARD_READ_ONLY" });
+    const { mode, lastPoll, jobs, starts } = daemon.dispatcher.status();
+    assert.equal(mode, "shadow");
+    assert.deepEqual(lastPoll.decisions.map(({ reason }) => reason), ["would_dispatch", "not_open", "not_open", "bad_handoff"]);
+    assert.deepEqual([jobs.length, starts, preflights, board.writes.length], [0, 0, 0, 0]);
+    assert.equal(calls.some(({ tool, args }) => tool === "batch_update_spreadsheet" || args.sheet_name === "Done"), false);
+    assert.deepEqual(board.tabs.Tasks.cells.slice(1), [open, completed, canceled, invalid]);
+    assert.equal(board.tabs.Done.cells.length, 1);
+  } finally {
+    await daemon.stop();
+  }
+});
+
 test("daemon polls without a wake and only the Muse connector can accept and finish a Juno row", async t => {
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "aios-dispatch-daemon-"));
   t.after(() => fs.rmSync(profileDir, { recursive: true, force: true }));
@@ -829,7 +962,7 @@ test("daemon polls without a wake and only the Muse connector can accept and fin
     ["P63", "Owner note", "Open", "Incomplete review", "Juno", "8"],
   ];
   let reads = 0;
-  let validationWrites = 0;
+  const writes = [];
   const museToken = "fixture-muse-token";
   const daemon = createDaemon({
     profileDir, dispatcherPollMs: 20,
@@ -843,16 +976,11 @@ test("daemon polls without a wake and only the Muse connector can accept and fin
         title: "Tasks", sheetId: 14, gridProperties: { rowCount: board.length, columnCount: board[0].length },
       } }] };
       if (tool === "batch_update_spreadsheet") {
-        assert.equal(args.requests.length, 1);
-        const { updateCells } = args.requests[0];
-        assert.deepEqual(updateCells.range, { sheetId: 14, startRowIndex: 8, endRowIndex: 9, startColumnIndex: 1, endColumnIndex: 2 });
-        board[8][1] = updateCells.rows[0].values[0].userEnteredValue.stringValue;
-        validationWrites++;
-        return {};
+        writes.push(args.requests);
+        assert.fail("Live dispatch must leave Tasks rows unchanged");
       }
       assert.equal(tool, "get_spreadsheet_range");
       if (args.range === "A1:J9") return { values: board.map(row => row.slice(0, 10)) };
-      if (args.range === "A9:K9") return { values: [[...board[8]]] };
       assert.equal(args.range, "A1:K9");
       reads++;
       return { values: board.map(row => [...row]) };
@@ -861,10 +989,11 @@ test("daemon polls without a wake and only the Muse connector can accept and fin
   });
   const { url } = await daemon.start({ port: 0 });
   try {
-    for (let i = 0; i < 50 && (reads < 3 || validationWrites === 0); i++) await wait(20);
+    for (let i = 0; i < 50 && reads < 3; i++) await wait(20);
     assert.ok(reads >= 3, "The polling timer should run repeatedly without a wake");
-    assert.equal(validationWrites, 1);
-    assert.match(board[8][1], /^Owner note\n\nAI-first OS bad_handoff: missing_project, missing_spec/);
+    assert.deepEqual(daemon.dispatcher.status().lastPoll.decisions.find(({ id }) => id === "P63").validationErrors,
+      ["missing_project", "missing_spec", "missing_result_recipient"]);
+    assert.equal(board[8][1], "Owner note");
     assert.equal(board[8][2], "Open");
     const route = `${url}/api/v2/intake/dispatcher/juno`;
     const post = async (action, body, token = museToken) => fetch(`${route}/${action}`, {
@@ -887,6 +1016,7 @@ test("daemon polls without a wake and only the Muse connector can accept and fin
     const finish = await (await post("finish", { requestId, result })).json();
     assert.ok(finish.finishedAt >= receipt.startedAt);
     assert.equal(finish.result, result);
+    assert.deepEqual(writes, []);
   } finally {
     await daemon.stop();
   }

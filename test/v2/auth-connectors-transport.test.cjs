@@ -348,3 +348,21 @@ test("optional Sheet sync plugin mirrors tasks cleanly when enabled and skips wh
     store.close();
   }
 });
+
+test("Sheet sync keeps Agent Tasks read-only in shadow and never falls back to its board tabs", async t => {
+  const store = createStore({ dbPath: ":memory:" });
+  t.after(() => store.close());
+  const profile = { connectors: { sheetsSync: { enabled: true, boardId: "fixture-board" } } };
+  const tabs = ["Tasks", "Done", "AIOS"];
+  const plugin = createSheetSyncPlugin({
+    store, getProfile: () => profile,
+    async callGoogleDrive(tool) {
+      assert.equal(tool, "get_spreadsheet_metadata");
+      return { sheets: tabs.map((title, sheetId) => ({ properties: { title, sheetId } })) };
+    },
+  });
+  assert.deepEqual(await plugin.syncOnce(), { synced: false, reason: "BOARD_READ_ONLY" });
+  profile.dispatcher = { mode: "live" };
+  tabs.pop();
+  assert.deepEqual(await plugin.syncOnce(), { synced: false, reason: "NO_TAB" });
+});
