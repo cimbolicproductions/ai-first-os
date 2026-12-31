@@ -87,6 +87,11 @@ default is shadow mode. Use `aios dispatcher status` to see the latest decisions
 up to 6 starts in board order without probing models, contacting recipients, or writing the
 board. `dispatcher.mode: "off"` disables polling.
 
+For dispatcher-only projects, create `dispatcher-projects.json` beside the private
+`profile.json` and restart the daemon. Use a JSON array of objects with `name`, an
+absolute `path`, and optional `aliases` and `repo` fields. The dispatcher combines
+these entries with the saved project list in memory and keeps the saved profile intact.
+
 To enable live pickup, add the following to the private profile and restart the daemon.
 The legacy bridge and any other automated board consumers must be out of service before
 live pickup. The dispatcher claims jobs in the profile's local SQLite database and reads one
@@ -99,10 +104,13 @@ in the task text, status, or Latest note on the ten-column layout.
 For a dispatchable handoff, put one supported agent in `To`. Identify one configured
 project by name, alias, repo, or exact path. When the Project column is empty, the
 dispatcher reads a `Project: Name.` prefix or a `[Project: Name]` marker in Task.
-If both markers are present, they must identify the same project. The mapped path must
-be an existing directory. Provide a `Spec file` path or labeled `Spec` text. A supplied spec file must resolve to an
-existing regular file inside the mapped project, using a project-relative or absolute
-local path. For a spec hosted elsewhere, put the requirements in `Spec` text.
+The leading marker may include extra words after a configured name or alias when the
+prefix identifies exactly one project. If both markers are present, they must identify
+the same project. With no project label, a configured alias that exactly matches the
+task ID may identify the project. The mapped path must be an existing directory. Provide a `Spec file`
+path or labeled `Spec` text. A spec file must be a nonempty local file inside the mapped
+project. When the handoff includes `Spec` text and its local file is missing, the poll
+records `spec_file_unavailable` under `validationWarnings` and uses the supplied text.
 The task description or spec can supply the acceptance criteria. The result recipient
 defaults to `From`. Use dedicated columns where available or put explicit handoff
 labels on separate lines in Latest note. `Spec` and `Acceptance criteria` can span lines.
@@ -152,9 +160,7 @@ failure can retry the saved checkpoint twice. Each start counts toward the daily
 through fresh preflight. The startup watchdog allows 2 minutes for the first output. Active
 `xhigh` planning gets a 10-minute window since the latest output, capped at 20 minutes total.
 The dispatcher holds unconfirmed external actions for review and records the failure in
-`aios dispatcher status`. In live mode it also adds each failure reason to the matching task's
-Latest note. It preserves existing text and checks the note for the run receipt if a write is
-unconfirmed. Juno's accepted work stays available for result delivery after a restart.
+`aios dispatcher status`. Juno's accepted work stays available for result delivery after a restart.
 
 ## Development & Verification
 

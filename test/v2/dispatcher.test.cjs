@@ -365,7 +365,7 @@ test("live marks an unavailable workspace on its first poll and can pick it up o
   assert.equal(f.checks[0].cwd, f.workspace);
 });
 
-test("spec file must be a real file in the mapped workspace even when inline text is present", async t => {
+test("live accepts a missing spec file with supplied text and still rejects unsafe references", async t => {
   const tasks = [row(1, { specFile: "missing.md" }), row(2, { specFile: "directory" }),
     row(3, { specFile: "../outside.md" }), row(4, { specFile: "https://example.com/spec.md" }),
     row(5, { specText: "", specFile: "review plan.md" }), row(6, { specText: "" })];
@@ -378,11 +378,31 @@ test("spec file must be a real file in the mapped workspace even when inline tex
   tasks[4].project = f.profile.projects[0].repo;
   tasks[5].project = `${f.workspace}${path.sep}.`;
   await discoverAndDispatch(f.up.dispatcher);
-  assert.deepEqual(f.up.dispatcher.status().lastPoll.decisions.map(item => [item.reason, item.validationErrors]), [
-    ...Array.from({ length: 4 }, () => ["bad_handoff", ["spec_file_unavailable"]]),
-    ["worker_handoff", undefined], ["worker_handoff", undefined],
+  assert.deepEqual(f.up.dispatcher.status().lastPoll.decisions.map(({ reason, validationErrors, validationWarnings }) =>
+    [reason, validationErrors, validationWarnings]), [
+    ["worker_handoff", undefined, ["spec_file_unavailable"]],
+    ...Array.from({ length: 3 }, () => ["bad_handoff", ["spec_file_unavailable"], undefined]),
+    ["worker_handoff", undefined, undefined], ["worker_handoff", undefined, undefined],
   ]);
-  assert.deepEqual(f.checks.map(check => check.taskId), ["P5", "P6"]);
+  assert.deepEqual(f.checks.map(check => check.taskId), ["P1", "P5", "P6"]);
+});
+
+test("shadow logs an unavailable file as a warning only when the task contains a spec", async t => {
+  const title = "Project: Example project. Review the report.";
+  const board = realLayoutBoard([
+    ["P1", `${title} Spec: Check the totals.`, "Codex", "Open", "", 1, "Owner", "", "", "missing.md"],
+    ["P2", title, "Codex", "Open", "", 2, "Owner", "", "", "missing.md"],
+    ["P3", `${title} Spec: TBD`, "Codex", "Open", "", 3, "Owner", "", "", "missing.md"],
+  ]);
+  const f = fixture(t, [], { ...board, mode: "shadow" });
+  await f.up.dispatcher.tick();
+  const { lastPoll, jobs, starts } = f.up.dispatcher.status();
+  assert.deepEqual(lastPoll.decisions, [
+    { id: "P1", agent: "codex", reason: "would_dispatch", validationWarnings: ["spec_file_unavailable"] },
+    { id: "P2", agent: "codex", reason: "bad_handoff", validationErrors: ["spec_file_unavailable"] },
+    { id: "P3", agent: "codex", reason: "bad_handoff", validationErrors: ["spec_file_unavailable"] },
+  ]);
+  assert.deepEqual([jobs.length, starts, f.checks.length, f.launches.length, board.writes.length], [0, 0, 0, 0, 0]);
 });
 
 test("a spec removed during preflight is marked bad before a worker can start", async t => {
@@ -900,16 +920,44 @@ test("Juno can recover a previously accepted receipt while new starts are paused
 test("starting the daemon in default shadow never invokes a board writer or worker preflight", async t => {
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "aios-dispatch-shadow-"));
   t.after(() => fs.rmSync(profileDir, { recursive: true, force: true }));
+  const localProjects = [
+    { name: "ai-first-os", aliases: ["Shared"], specFile: "os.md" },
+    { name: "CheckerInner", aliases: ["CheckerInn-er", "checkerinn-er", "Shared App"], specFile: "checker.md" },
+    { name: "Game Studio", aliases: ["game studio", "P211", "P15"], specFile: "game.md" },
+  ].map(({ specFile, ...project }) => {
+    const workspace = fs.mkdtempSync(path.join(profileDir, "workspace-"));
+    fs.writeFileSync(path.join(workspace, specFile), "Review the release requirements.");
+    return { ...project, path: workspace };
+  });
+  fs.writeFileSync(path.join(profileDir, "dispatcher-projects.json"), JSON.stringify(localProjects));
   const open = ["P1", "Project: Example project. Spec: Review the report.", "Gemini", "Open", "", 1, "Owner"];
   const completed = ["P2", "Completed review", "Claude", "Completed"];
   const canceled = ["P3", "Superseded review", "Codex", "Canceled"];
   const invalid = ["P4", "Incomplete handoff", "Gemini", "Open"];
-  const board = realLayoutBoard([open, completed, canceled, invalid]);
+  const mapped = [
+    ["ai-first-os. Review the release.", "os.md"],
+    ["CheckerInner. Review the release.", "checker.md"],
+    ["CheckerInn-er. Review the release.", "checker.md"],
+    ["checkerinn-er. Review the release.", "checker.md"],
+    ["CheckerInn-er iOS 1.0.0 App Store Connect setup.", "checker.md"],
+    ["Game Studio. Review the build.", "game.md"],
+    ["game studio. Review the build.", "game.md"],
+    ["P211. Review the build.", "game.md"],
+  ].map(([title, specFile], index) => [
+    `P${index + 5}`, `Project: ${title}`, "Codex", "Open", "", index + 5, "Owner", "", "", specFile,
+  ]);
+  const ownerAssigned = ["P13", "Project: P211. Review the build.", "Dom", "Open", "", 13, "Owner", "", "", "game.md"];
+  const ambiguous = ["P14", "Project: Shared App review.", "Codex", "Open", "Spec: Review the release.", 14, "Owner"];
+  const idAlias = ["P211", "Review the build.", "Codex", "Open", "", 15, "Owner", "", "", "game.md"];
+  const explicitUnknown = ["P15", "Project: no such project. Review the build.", "Codex", "Open", "", 16, "Owner", "", "", "game.md"];
+  const rows = [open, completed, canceled, invalid, ...mapped, ownerAssigned, ambiguous, idAlias, explicitUnknown];
+  const board = realLayoutBoard(rows);
   saveProfile({
     connectors: { sheetsSync: { boardId: board.boardId, enabled: true } },
     dispatcher: { models: { antigravity: { modelId: "example-model" } } },
     projects: [{ name: handoff.project, path: profileDir }],
   }, { profileDir });
+  const savedProfile = fs.readFileSync(path.join(profileDir, "profile.json"), "utf8");
   const calls = [];
   let polls = 0;
   let preflights = 0;
@@ -932,11 +980,18 @@ test("starting the daemon in default shadow never invokes a board writer or work
     assert.deepEqual(await daemon.sheetSync.syncOnce(), { synced: false, reason: "BOARD_READ_ONLY" });
     const { mode, lastPoll, jobs, starts } = daemon.dispatcher.status();
     assert.equal(mode, "shadow");
-    assert.deepEqual(lastPoll.decisions.map(({ reason }) => reason), ["would_dispatch", "not_open", "not_open", "bad_handoff"]);
+    assert.deepEqual(lastPoll.decisions.map(({ reason }) => reason), [
+      ...Array(6).fill("would_dispatch"), ...Array(3).fill("daily_limit"),
+      "bad_handoff", "bad_handoff", "daily_limit", "bad_handoff", "not_open", "not_open", "bad_handoff",
+    ]);
+    assert.deepEqual(lastPoll.decisions.find(({ id }) => id === "P13").validationErrors, ["invalid_recipient"]);
+    assert.ok(lastPoll.decisions.find(({ id }) => id === "P14").validationErrors.includes("ambiguous_project"));
+    assert.deepEqual(lastPoll.decisions.find(({ id }) => id === "P15").validationErrors, ["unmapped_project"]);
     assert.deepEqual([jobs.length, starts, preflights, board.writes.length], [0, 0, 0, 0]);
     assert.equal(calls.some(({ tool, args }) => tool === "batch_update_spreadsheet" || args.sheet_name === "Done"), false);
-    assert.deepEqual(board.tabs.Tasks.cells.slice(1), [open, completed, canceled, invalid]);
+    assert.deepEqual(board.tabs.Tasks.cells.slice(1), rows);
     assert.equal(board.tabs.Done.cells.length, 1);
+    assert.equal(fs.readFileSync(path.join(profileDir, "profile.json"), "utf8"), savedProfile);
   } finally {
     await daemon.stop();
   }
