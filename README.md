@@ -71,6 +71,51 @@ On Windows, `models.preferCodexDesktop` selects the registered Codex desktop pac
 It locates the current installed package after updates. This app setting and the wake watcher model policy apply to
 different execution paths.
 
+## Always-on Board Dispatcher
+
+When the v2 daemon has a board ID, it polls the Tasks tab at startup and every minute. The
+default is shadow mode. Use `aios dispatcher status` to see the latest decisions and any
+previously saved jobs and receipts. Shadow mode simulates up to 6 starts in board order
+without probing models or contacting recipients. `dispatcher.mode: "off"` disables polling.
+
+To enable live pickup, add the following to the private profile and restart the daemon.
+The legacy bridge and any other automated board consumers must be out of service before
+live pickup. The dispatcher claims jobs in the profile's local SQLite database. It reads
+the shared board through the existing connector and leaves its cells as received.
+
+```json
+{
+  "dispatcher": {
+    "mode": "live",
+    "models": {
+      "antigravity": { "modelId": "<exact installed model ID>" }
+    },
+    "junoEnabled": true
+  }
+}
+```
+
+Add exact `claude` or `codex` models under `models` to dispatch their rows as well. Each
+local CLI must pass the existing version, sign-in, and model preflight before the dispatcher
+reserves a slot. Local workers return read-only results. The dispatcher shares one limit
+of 6 automatic starts per America/Chicago calendar day across all lanes. It skips held
+rows, standing instructions, references, and excluded project rows. Pending jobs have no
+expiry and need a fresh eligible board row before they can start.
+
+Juno uses the authenticated Muse connector. The Muse OpenAPI exposes
+`getJunoDispatchQueue`, `acceptJunoDispatch`, and `finishJunoDispatch` when the Juno route
+is enabled. Juno calls the queue operation when available, reuses a generated UUID when
+retrying acceptance, and begins after receiving a start receipt. The same UUID records
+the result and recovers an accepted assignment from the queue after a disconnect.
+Without a Muse client checking this queue, Juno's rows remain queued.
+
+On Windows, `aios autostart on` registers the existing per-user sign-in launcher for
+the daemon supervisor. `aios autostart off` removes that registration. The supervisor
+restarts the daemon after a crash. A detached local worker stores its own receipts. The
+dispatcher can reclaim reservations that never reached a worker and records a worker
+that disappeared after launch as interrupted for review. It preserves Juno's accepted
+work for result delivery after a restart.
+
 ## Development & Verification
 
 ```bash

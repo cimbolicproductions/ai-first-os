@@ -74,6 +74,10 @@ test("CLI init, doctor, status, chat, pause/resume, logs, and models work cleanl
   const models = JSON.parse(modelsRes.stdout).models;
   assert.deepEqual([...new Set(models.map(model => model.provider))].sort(), ["claude", "codex", "opencode"]);
 
+  const dispatcherRes = runCli(["dispatcher", "status"]);
+  assert.equal(dispatcherRes.status, 0, dispatcherRes.stderr);
+  assert.equal(JSON.parse(dispatcherRes.stdout).mode, "shadow");
+
   const status = runStatus({
     profileDir,
     detect: () => [{ id: "claude", label: "Claude Code", installed: true, signedIn: true, headless: true }],
@@ -150,6 +154,11 @@ test("preserved core guards: no-purchase, relay queuePaused, autostart v2, and k
 
   const plan = planAutostart({ cliPath: "/app/bin/aios.cjs", profileDir: "/home/u/.aios", homeDir: "/home/u", platform: "linux" });
   assert.ok(plan.files[0].content.includes("--profile-dir"));
+
+  const windows = planAutostart({ cliPath: "C:/Program Files/AIOS/bin/aios.cjs", profileDir: "C:/User Profile/AIOS", platform: "win32" });
+  assert.match(windows.files[0].content, /keep-alive.*--profile-dir.*C:\/User Profile\/AIOS/);
+  assert.deepEqual(windows.install[0][1].slice(0, 2), ["add", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"]);
+  assert.deepEqual(windows.uninstall[0][1].slice(0, 2), ["delete", windows.install[0][1][1]]);
 
   clearSecretCache();
   let calls = 0;
