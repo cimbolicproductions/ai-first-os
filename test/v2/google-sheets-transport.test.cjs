@@ -62,6 +62,7 @@ test("direct Tasks reads project A–J, page past empty ranges, and reuse the OA
   assert.equal(limited, false);
   assert.deepEqual(tasks.map(entry => entry.id), ["P7", "P8"]);
   assert.equal(tasks[0].specFile, "plan.md");
+  assert.equal(tasks[0].resultRecipient, "Juno");
   assert.equal(tasks[0].notes, "Line one\nLine two");
   assert.equal(tasks[0].order, 3);
   assert.deepEqual(f.requests.slice(1).map(url => decodeURIComponent(url.pathname.split("/values/")[1])), [
@@ -81,7 +82,7 @@ test("dispatcher reads multiline handoff fields from notes and supports dedicate
     "Result recipient: Example owner",
   ].join("\n");
   const first = ["P9", "Review report", "Gemini", "Open", notes];
-  const second = ["P10", "Review notes", "Claude", "Open", "Spec: Old instructions", 2, "", "", "", "plan.md",
+  const second = ["P10", "Project: Older project. Review notes. [Project: Third project]", "Claude", "Open", "Spec: Old instructions", 2, "", "", "", "plan.md",
     "Second project", "Use the new instructions.", "List open questions.", "Second owner", true];
   const headers = [...header, "Project", "Spec text", "Acceptance criteria", "Result recipient", "Trial"];
   const callGoogleDrive = async (tool, args) => {
@@ -117,18 +118,20 @@ test("the dispatcher rejects a grid with competing To columns", async () => {
   await assert.rejects(readDispatchBoard({ boardId, callGoogleDrive }), { code: "BOARD_HEADERS_MISSING" });
 });
 
-test("a direct task lookup searches the archive past row 2000 within columns A-J", async () => {
+test("a direct task lookup searches the archive past row 2000 and includes Done columns K-N", async () => {
   const f = fakeGoogle(url => {
     if (!url.pathname.includes("/values/")) return Response.json({ sheets: [tab("Tasks", 2), tab("Done", 2001, 26)] });
     const range = decodeURIComponent(url.pathname.split("/values/")[1]);
     if (range === "'Tasks'!A1:J2") return values(range, [header, task]);
-    if (range === "'Done'!A1:J500") return values(range, [["Status", "Task", "ID", "To"]]);
-    if (range === "'Done'!A2001:J2001") return values(range, [["Done", "Archived work", "P8", "Codex"]]);
+    if (range === "'Done'!A1:N500") return values(range, [[...header, "What was asked", "What was completed", "Done by", "Completed"]]);
+    if (range === "'Done'!A2001:N2001") return values(range, [["P8", "Archived work", "Codex", "Done", "", "", "", "", "", "",
+      "Check the release notes", "Flagged three gaps", "Claude", "12/30/2026, 08:04:05 PM CST"]]);
     return values(range);
   });
-  assert.match(await readBoardTask({ boardId, directSheets: f.directSheets, callGoogleDrive: noMcp, taskId: "P8" }), /Done.*\nArchived work/);
+  assert.match(await readBoardTask({ boardId, directSheets: f.directSheets, callGoogleDrive: noMcp, taskId: "P8" }),
+    /Done.*\nArchived work[\s\S]*Check the release notes[\s\S]*Flagged three gaps[\s\S]*Claude[\s\S]*12\/30\/2026, 08:04:05 PM CST/);
   assert.deepEqual(f.requests.filter(url => url.pathname.includes("/values/")).map(url => decodeURIComponent(url.pathname.split("/values/")[1])), [
-    "'Tasks'!A1:J2", "'Done'!A1:J500", "'Done'!A501:J1000", "'Done'!A1001:J1500", "'Done'!A1501:J2000", "'Done'!A2001:J2001",
+    "'Tasks'!A1:J2", "'Done'!A1:N500", "'Done'!A501:N1000", "'Done'!A1001:N1500", "'Done'!A1501:N2000", "'Done'!A2001:N2001",
   ]);
 });
 

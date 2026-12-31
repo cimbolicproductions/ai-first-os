@@ -13,7 +13,7 @@ const { createDispatchQueue, chicagoDay } = require("../../lib/v2/dispatcher-sto
 const { runLocalDispatch } = require("../../lib/v2/dispatcher-worker.cjs");
 const { createDaemon } = require("../../lib/v2/daemon.cjs");
 const { saveProfile } = require("../../lib/v2/profile.cjs");
-const { readDispatchBoard, writeDispatchFailure, writeDispatchBadHandoffs } = require("../../lib/v2/board-status.cjs");
+const { readDispatchBoard, writeDispatchFailure, writeDispatchBadHandoffs, archiveDispatchRows } = require("../../lib/v2/board-status.cjs");
 
 const handoff = {
   project: "Example project",
@@ -36,7 +36,7 @@ async function discoverAndDispatch(dispatcher) {
   await dispatcher.tick();
 }
 
-function fixture(t, tasks, { mode = "live", preflight, launch, isAlive = () => false, readBoard, writeBoardFailure, writeBoardBadHandoffs } = {}) {
+function fixture(t, tasks, { mode = "live", preflight, launch, isAlive = () => false, readBoard, writeBoardFailure, writeBoardBadHandoffs, writeBoardArchive } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aios-dispatch-test-"));
   const dbPath = path.join(dir, "os.db");
   let at = Date.parse("2026-11-01T05:05:00Z");
@@ -57,6 +57,7 @@ function fixture(t, tasks, { mode = "live", preflight, launch, isAlive = () => f
     const dispatcher = createDispatcher({
       store, getProfile: () => profile, boardId: "fixture-board",
       readBoard: readBoard || (async () => ({ tasks, limited: false })), writeBoardFailure, writeBoardBadHandoffs, now,
+      writeBoardArchive,
       preflight: { check: async details => {
         checks.push(details);
         return preflight ? preflight(details) : { ok: true, workerPath: "fake-worker" };
@@ -81,6 +82,155 @@ function fixture(t, tasks, { mode = "live", preflight, launch, isAlive = () => f
   });
   return { get up() { return up; }, profile, dbPath, workspace, checks, launches, reopen, jump: ms => { at += ms; }, now };
 }
+
+function realLayoutBoard(rows, { beforeRowRead, onWrite } = {}) {
+  const headers = ["ID", "Task", "To", "Status", "Latest note", "Order", "From", "Updated", "Created", "Spec file"];
+  const tabs = {
+    Tasks: { sheetId: 14, cells: [headers, ...rows] },
+    Done: { sheetId: 15, cells: [[...headers, "What was asked", "What was completed", "Done by", "Completed"]] },
+  };
+  const writes = [];
+  const boardId = "fixture-board";
+  async function callGoogleDrive(tool, args) {
+    assert.equal(args.spreadsheet_id, boardId);
+    if (tool === "get_spreadsheet_metadata") return { sheets: Object.entries(tabs).map(([title, { sheetId, cells }]) => ({
+      properties: { title, sheetId, gridProperties: { rowCount: cells.length, columnCount: cells[0].length } },
+    })) };
+    if (tool === "get_spreadsheet_range") {
+      const [, start, last, end] = /^A(\d+):([JN])(\d+)$/.exec(args.range);
+      if (args.sheet_name === "Tasks" && start !== "1") beforeRowRead?.(tabs.Tasks.cells);
+      return { values: tabs[args.sheet_name].cells.slice(Number(start) - 1, Number(end))
+        .map(row => row.slice(0, last === "J" ? 10 : 14)) };
+    }
+    assert.equal(tool, "batch_update_spreadsheet");
+    const [{ appendCells }, ...deletes] = args.requests;
+    assert.equal(appendCells.sheetId, 15);
+    assert.equal(appendCells.fields, "userEnteredValue");
+    assert.equal(appendCells.rows.length, deletes.length);
+    writes.push(args.requests);
+    onWrite?.();
+    for (const { values } of appendCells.rows) tabs.Done.cells.push(values.map(({ userEnteredValue }) =>
+      userEnteredValue.stringValue ?? userEnteredValue.numberValue ?? userEnteredValue.boolValue));
+    for (const { deleteDimension: { range } } of deletes) {
+      assert.deepEqual({ ...range, startIndex: undefined, endIndex: undefined },
+        { sheetId: 14, dimension: "ROWS", startIndex: undefined, endIndex: undefined });
+      assert.equal(range.endIndex, range.startIndex + 1);
+      tabs.Tasks.cells.splice(range.startIndex, 1);
+    }
+    return {};
+  }
+  const board = { boardId, callGoogleDrive };
+  return { tabs, writes, readBoard: options => readDispatchBoard({ ...board, ...options }),
+    writeBoardArchive: options => archiveDispatchRows({ ...board, ...options }) };
+}
+
+test("default shadow validates A-J handoffs with title markers, aliases, From and implicit criteria", async t => {
+  const board = realLayoutBoard([
+    ["P1", "Project: sample-3.0 (sample.test). URGENT Spec A: Return a list of regressions.", "Gemini", "Open", "", 1, "Owner"],
+    ["P271", "Client | Review and revise the report. Return the revision here for Codex QA. [Project: example-site]", "Codex", "Open", "", 2, "Juno", "", "", "plan.md"],
+    ["P3", "Project: sample-3.0. Review the report. [Project: other-site]", "Gemini", "Open", "Spec: List errors.", 3, "Owner"],
+    ["P4", "Project: sample-3.0; [Project: example-site] Review the report.", "Gemini", "Open", "Spec: List errors.\nResult recipient: QA", 4, "Owner"],
+    ["P5", "Review the report and list errors.", "Gemini", "Open", "Project: example-site", 5, "Owner"],
+    ["P6", "", "Gemini", "Open", "Project: example-site", 6, "Owner", "", "", "plan.md"],
+    ["P7", "Project: sample-3.0", "Gemini", "Done", "Review delivered.", 7, "Owner"],
+    ["P8", "Project: sample-3.0\nRevision", "Gemini", "Open", "", 8, "Owner", "", "", "plan.md"],
+    ["P9", "Revision [Project: sample-3.0]", "Gemini", "Open", "Spec: List errors.", 9, "Owner"],
+  ]);
+  const f = fixture(t, [], { ...board, writeBoardFailure: () => assert.fail("Shadow wrote a failure"),
+    writeBoardBadHandoffs: () => assert.fail("Shadow wrote a validation note") });
+  delete f.profile.dispatcher.mode;
+  f.profile.projects[0].aliases = ["sample-3.0", "example-site"];
+  f.profile.projects.push({ name: "Other", aliases: ["other-site"], path: f.workspace });
+  fs.writeFileSync(path.join(f.workspace, "plan.md"), "Return the edited report for QA.");
+  const { tasks } = await board.readBoard({});
+  assert.equal(tasks[0].project, "sample-3.0");
+  assert.equal(tasks[1].project, "example-site");
+  assert.equal(tasks[1].resultRecipient, "Juno");
+  assert.equal(tasks[3].resultRecipient, "QA");
+  assert.equal(tasks[6].project, "sample-3.0");
+  await discoverAndDispatch(f.up.dispatcher);
+  const { mode, lastPoll, jobs, starts } = f.up.dispatcher.status();
+  assert.equal(mode, "shadow");
+  assert.deepEqual(lastPoll.decisions.map(({ id, reason, validationErrors }) => [id, reason, validationErrors]), [
+    ["P1", "would_dispatch", undefined], ["P271", "would_dispatch", undefined], ["P3", "bad_handoff", ["ambiguous_project"]],
+    ["P4", "would_dispatch", undefined], ["P5", "bad_handoff", ["missing_spec"]], ["P6", "missing_task", undefined],
+    ["P7", "not_open", undefined], ["P8", "would_dispatch", undefined], ["P9", "would_dispatch", undefined],
+  ]);
+  assert.deepEqual([jobs.length, starts, f.checks.length, f.launches.length, board.writes.length], [0, 0, 0, 0, 0]);
+});
+
+test("live Rule 14 moves completed and canceled rows with Central Time and skips protected rows", async t => {
+  const protectedName = ["Rent", "Washers", "SA"].join("");
+  const completed = ["P1", "Review the report", "Codex", "Completed", "Sent the revised report.", 1, "Owner", "Dec 31", "Dec 30", "plan.md"];
+  const canceled = ["P2", "Review the old report", "Claude", "Cancelled", "The report was superseded.", 2, "Owner"];
+  const protectedRow = ["P3", `Review report [Project: ${protectedName}]`, "Codex", "Done"];
+  const protectedAlias = ["P4", "Project: protected-alias. Update report.", "Codex", "Canceled"];
+  const open = ["P5", "Remain open", "Juno", "Waiting on Dom"];
+  const board = realLayoutBoard([completed, protectedRow, canceled, protectedAlias, open]);
+  const f = fixture(t, [], board);
+  f.profile.projects.push({ name: protectedName, aliases: ["protected-alias"], path: f.workspace });
+  await f.up.dispatcher.tick();
+  assert.deepEqual(board.tabs.Tasks.cells.slice(1), [protectedRow, protectedAlias, open]);
+  assert.deepEqual(board.tabs.Done.cells.slice(1), [
+    [...completed, completed[1], completed[4], "Codex", "11/01/2026, 12:05:00 AM CDT"],
+    [...canceled, "", "", "", canceled[1], canceled[4], "Claude", "11/01/2026, 12:05:00 AM CDT"],
+  ]);
+  assert.deepEqual(f.up.dispatcher.status().lastPoll.archiveWriteErrors, []);
+  await f.up.dispatcher.tick();
+  assert.equal(board.writes.length, 1);
+  assert.equal(f.launches.length, 0);
+});
+
+test("archive retries a read failure and rechecks row changes before writing", async t => {
+  let failOnce = true;
+  const board = realLayoutBoard([
+    ["P1", "Review report", "Claude", "Done"], ["P2", "Cancel a review", "Codex", "Canceled"],
+  ], { beforeRowRead(rows) {
+    if (failOnce) {
+      failOnce = false;
+      throw Object.assign(new Error("Synthetic read failure"), { code: "SHEET_TIMEOUT" });
+    }
+    if (rows[2]) rows[2][3] = "Waiting on Dom";
+  } });
+  const f = fixture(t, [], board);
+  f.jump(Date.parse("2026-12-31T02:04:05Z") - f.now());
+  await f.up.dispatcher.tick();
+  assert.deepEqual(board.tabs.Tasks.cells.slice(1).map(row => row[0]), ["P1", "P2"]);
+  assert.equal(board.tabs.Done.cells.length, 1);
+  const { archiveWriteErrors } = f.up.dispatcher.status().lastPoll;
+  assert.deepEqual(Object.fromEntries(archiveWriteErrors.map(({ id, code }) => [id, code])),
+    { P1: "SHEET_TIMEOUT", P2: "SHEET_TIMEOUT" });
+  await f.up.dispatcher.tick();
+  assert.deepEqual(board.tabs.Tasks.cells.slice(1).map(row => row[0]), ["P2"]);
+  assert.equal(board.tabs.Done.cells[1][13], "12/30/2026, 08:04:05 PM CST");
+  assert.deepEqual(f.up.dispatcher.status().lastPoll.archiveWriteErrors, [{ id: "P2", code: "BOARD_ROW_UNAVAILABLE" }]);
+});
+
+test("an unconfirmed archive write stays held across restarts", async t => {
+  const board = realLayoutBoard([["P1", "Review report", "Claude", "Done"]], {
+    onWrite() { throw Object.assign(new Error("Synthetic write failure"), { code: "SHEET_TIMEOUT" }); },
+  });
+  const f = fixture(t, [], board);
+  await f.up.dispatcher.tick();
+  const { dispatcher } = f.reopen();
+  await dispatcher.tick();
+  assert.equal(board.writes.length, 1);
+  assert.equal(board.tabs.Tasks.cells.length, 2);
+  assert.equal(board.tabs.Done.cells.length, 1);
+  assert.deepEqual(dispatcher.status().lastPoll.archiveWriteErrors, [{ id: "P1", code: "BOARD_ARCHIVE_UNCONFIRMED" }]);
+});
+
+test("archive skips IDs already present in Done and rechecks live mode before a write", async t => {
+  const board = realLayoutBoard([
+    ["P1", "Review report", "Claude", "Done"], ["P2", "Cancel a review", "Codex", "Canceled"],
+  ], { beforeRowRead() { f.profile.dispatcher.mode = "shadow"; } });
+  board.tabs.Done.cells.push(["P1", "Earlier report", "Claude", "Done"]);
+  const f = fixture(t, [], board);
+  await f.up.dispatcher.tick();
+  assert.deepEqual(board.writes, []);
+  assert.deepEqual(f.up.dispatcher.status().lastPoll.archiveWriteErrors,
+    [{ id: "P1", code: "BOARD_ROW_UNAVAILABLE" }, { id: "P2", code: "BOARD_ROW_UNAVAILABLE" }]);
+});
 
 function fakeFailureBoard({ beforeRowRead, onWrite } = {}) {
   const rows = [
@@ -164,8 +314,8 @@ for (const [label, overrides, error] of [
   ["missing project", { project: "" }, "missing_project"],
   ["unmapped project", { project: "Unknown project" }, "unmapped_project"],
   ["missing spec", { specText: "  " }, "missing_spec"],
-  ["missing acceptance criteria", { acceptanceCriteria: "" }, "missing_acceptance_criteria"],
-  ["placeholder acceptance criteria", { acceptanceCriteria: "TBD" }, "missing_acceptance_criteria"],
+  ["missing acceptance criteria", { title: "Review", specText: "", acceptanceCriteria: "" }, ["missing_spec", "missing_acceptance_criteria"]],
+  ["placeholder acceptance criteria", { title: "Review", specText: "", acceptanceCriteria: "TBD" }, ["missing_spec", "missing_acceptance_criteria"]],
   ["missing result recipient", { resultRecipient: "" }, "missing_result_recipient"],
 ]) {
   test(`shadow marks a handoff with ${label} without writing the board`, async t => {
@@ -176,7 +326,7 @@ for (const [label, overrides, error] of [
     const { lastPoll, jobs, starts } = f.up.dispatcher.status();
     const [decision] = lastPoll.decisions;
     assert.equal(decision.reason, "bad_handoff");
-    assert.deepEqual(decision.validationErrors, [error]);
+    assert.deepEqual(decision.validationErrors, [error].flat());
     assert.deepEqual(lastPoll.failureReports, []);
     assert.deepEqual([jobs.length, starts, f.checks.length, f.launches.length, writeCalls], [0, 0, 0, 0, 0]);
   });
@@ -241,7 +391,7 @@ test("a spec removed during preflight is marked bad before a worker can start", 
 
 test("live adds one validation note, preserves the row, and dispatches after repair", async t => {
   const board = fakeFailureBoard();
-  board.rows[1][7] = handoffNote.replace(`Acceptance criteria: ${handoff.acceptanceCriteria}\n`, "");
+  board.rows[1][7] = handoffNote.replace(`Spec: ${handoff.specText}\n`, "");
   const before = [...board.rows[1]];
   const f = fixture(t, [], board);
   await f.up.dispatcher.tick();
@@ -250,7 +400,7 @@ test("live adds one validation note, preserves the row, and dispatches after rep
   assert.deepEqual(lastPoll.validationWriteErrors, []);
   assert.deepEqual([jobs.length, starts, f.checks.length, f.launches.length], [0, 0, 0, 0]);
   const expected = [...before];
-  expected[1] += "\n\nAI-first OS bad_handoff: missing_acceptance_criteria";
+  expected[1] += "\n\nAI-first OS bad_handoff: missing_spec";
   assert.deepEqual(board.rows[1], expected);
   await f.reopen().dispatcher.tick();
   assert.deepEqual(board.writes, [expected[1]]);
@@ -308,7 +458,7 @@ test("local dispatch and Juno acceptance recheck validation after discovery", as
   const marks = [];
   const f = fixture(t, tasks, {
     preflight() {
-      tasks[0].acceptanceCriteria = "";
+      tasks[0].specText = "";
       return { ok: true, workerPath: "fake-worker" };
     },
     writeBoardBadHandoffs({ reports }) {
@@ -326,7 +476,7 @@ test("local dispatch and Juno acceptance recheck validation after discovery", as
   assert.deepEqual(marks, [["P2"]]);
   await dispatcher.tick();
   assert.deepEqual(dispatcher.status().lastPoll.decisions.map(item => item.validationErrors), [
-    ["missing_acceptance_criteria"], ["missing_result_recipient"],
+    ["missing_spec"], ["missing_result_recipient"],
   ]);
   assert.deepEqual(dispatcher.junoWork().queued, []);
   assert.equal(dispatcher.status().starts, 0);

@@ -96,19 +96,24 @@ Codex MCP reads the full legacy layout when the grid has a different width so th
 check any extra columns for holds and project exclusions. Put holds and standing instructions
 in the task text, status, or Latest note on the ten-column layout.
 
-For a dispatchable handoff, put one supported agent in `To`. Supply a `Project` that
-identifies one configured project by name, alias, repo, or exact path. The mapped path must
-be an existing directory. Provide a `Spec file` path or `Spec` text, plus
-`Acceptance criteria` and `Result recipient`. A supplied spec file must resolve to an
+For a dispatchable handoff, put one supported agent in `To`. Identify one configured
+project by name, alias, repo, or exact path. When the Project column is empty, the
+dispatcher reads a `Project: Name.` prefix or a `[Project: Name]` marker in Task.
+If both markers are present, they must identify the same project. The mapped path must
+be an existing directory. Provide a `Spec file` path or labeled `Spec` text. A supplied spec file must resolve to an
 existing regular file inside the mapped project, using a project-relative or absolute
 local path. For a spec hosted elsewhere, put the requirements in `Spec` text.
-Use dedicated columns if present, or
-put those labels on separate lines in Latest note followed by a colon and the value.
-`Spec` and `Acceptance criteria` can continue on the following lines.
+The task description or spec can supply the acceptance criteria. The result recipient
+defaults to `From`. Use dedicated columns where available or put explicit handoff
+labels on separate lines in Latest note. `Spec` and `Acceptance criteria` can span lines.
 
 An invalid handoff appears as `bad_handoff` with `validationErrors` in the latest poll.
 Live mode also appends a validation note to `Latest note` after checking the row again.
 `lastPoll.validationWriteErrors` lists marks the dispatcher could not record on the board.
+In live mode, the dispatcher moves rows marked Done, Completed, or Canceled to Done
+under board rule 14. The move fills columns K–N with the requested work, completion
+summary, agent and Central Time observed by the dispatcher. `lastPoll.archiveWriteErrors`
+lists rows it could not move. Excluded project rows stay on the board as received.
 Trial, reference, and standing rows appear in the backlog. Mark a trial with `Trial` in the Type column or prefix the task with
 `Trial:` on the ten-column layout.
 
