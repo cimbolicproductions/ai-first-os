@@ -77,6 +77,32 @@ test("an incompatible newer CLI falls back to an older CLI with the same model a
   assert.deepEqual(checked, [desktop, global].map(workerPath => ({ workerPath, modelId: codexModel, effort: "xhigh" })));
 });
 
+test("automatic Gemini dispatch requires the worker isolation flags before sign-in and model checks", async t => {
+  const store = createStore({ dbPath: ":memory:" });
+  t.after(() => store.close());
+  let help = "agy --help --no-server";
+  const calls = [];
+  const preflight = createPreflight({
+    store,
+    resolveCli: () => ({ workerPath: "fixture-agy", version: "1.5.31" }),
+    async command(provider, workerPath, args) {
+      assert.equal(provider, "antigravity");
+      assert.equal(workerPath, "fixture-agy");
+      assert.deepEqual(args, ["--help"]);
+      calls.push("help");
+      return { code: 0, stdout: help };
+    },
+    probeAuth() { calls.push("auth"); return true; },
+    probeModel() { calls.push("model"); return true; },
+  });
+  const request = { provider: "antigravity", modelId: "fixture-model", blockConnectors: true };
+  assert.equal((await preflight.check(request)).code, "CLI_UNSUPPORTED");
+  assert.deepEqual(calls, ["help"]);
+  help += " --settings";
+  assert.equal((await preflight.check(request)).ok, true);
+  assert.deepEqual(calls, ["help", "help", "auth", "model"]);
+});
+
 test("auth failure blocks the pipeline and wake starts, notifies once across store reopen, and recovers", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "aios-preflight-"));
   const dbPath = path.join(root, "preflight.db");

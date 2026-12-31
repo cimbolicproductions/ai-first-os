@@ -42,7 +42,7 @@ function fixture(t, tasks, { mode = "live", preflight, launch, isAlive = () => f
       async launchLocal(runId) {
         launches.push(runId);
         if (launch) return launch({ queue, runId, now });
-        await runLocalDispatch({ queue, runId, now, pid: 123, runner: async ({ onSpawn }) => {
+        await runLocalDispatch({ queue, runId, pid: 123, runner: async ({ onSpawn }) => {
           onSpawn();
           return { ok: true, exitCode: 0, stdout: "Review delivered." };
         } });
@@ -57,7 +57,7 @@ function fixture(t, tasks, { mode = "live", preflight, launch, isAlive = () => f
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  return { get up() { return up; }, profile, checks, launches, reopen, jump: ms => { at += ms; }, now };
+  return { get up() { return up; }, profile, dbPath, checks, launches, reopen, jump: ms => { at += ms; }, now };
 }
 
 test("shadow records eligible rows and skips held, standing, recurring, reference, protected and duplicate rows", async t => {
@@ -150,35 +150,82 @@ test("unavailable recipients stay queued across restarts and multi-day sleep, wi
   assert.equal((await dispatcher.acceptJuno("P31", randomUUID())).startedAt, f.now());
 });
 
-test("crash recovery retries an unstarted reservation and preserves live, finished, and interrupted work", async t => {
-  const f = fixture(t, [row(40), row(41), row(42), row(43)], {
+test("crash recovery retries both unstarted states and preserves live and finished work", async t => {
+  const f = fixture(t, [row(40), row(41), row(42), row(43), row(44)], {
     isAlive: pid => pid === 456,
-    launch({ queue, runId, now }) {
+    launch({ queue, runId }) {
       const job = queue.findRun(runId);
       if (job.task_id !== "P40") {
-        assert.ok(queue.beginLocal(runId, job.task_id === "P43" ? 456 : 123, chicagoDay(now())));
-        queue.recordStart(runId);
+        assert.ok(queue.beginLocal(runId, job.task_id === "P43" ? 456 : 123));
+        if (job.task_id !== "P44") queue.recordStart(runId);
       }
       if (job.task_id === "P42") queue.finish(runId, { ok: true, text: "Persisted" });
     },
   });
   await f.up.dispatcher.tick();
-  assert.equal(f.launches.length, 4);
+  assert.equal(f.launches.length, 5);
   const originalRun = f.up.dispatcher.status().jobs.find(job => job.task_id === "P40").run_id;
+  const unstartedRun = f.up.dispatcher.status().jobs.find(job => job.task_id === "P44").run_id;
   f.jump(10 * 60 * 1000);
   const { dispatcher, queue } = f.reopen();
   await dispatcher.tick();
-  assert.equal(f.launches.length, 5);
+  assert.equal(f.launches.length, 7);
   const byId = Object.fromEntries(dispatcher.status().jobs.map(job => [job.task_id, job]));
   assert.notEqual(byId.P40.run_id, originalRun);
-  assert.equal(queue.beginLocal(originalRun, 123, chicagoDay(f.now())), null);
+  assert.equal(queue.beginLocal(originalRun, 123), null);
   assert.equal(byId.P41.state, "interrupted");
   assert.notEqual(byId.P41.started_at, null);
-  assert.equal(byId.P41.finished_at, null);
+  assert.equal(byId.P41.finished_at, f.now());
+  assert.deepEqual(JSON.parse(byId.P41.result_json), { ok: false, failure: "worker_interrupted" });
   assert.equal(byId.P42.state, "finished");
   assert.equal(byId.P42.result_json, '{"ok":true,"text":"Persisted"}');
   assert.equal(byId.P43.state, "running");
   assert.equal(queue.finish(byId.P43.run_id, { ok: true }).state, "finished");
+  assert.notEqual(byId.P44.run_id, unstartedRun);
+  assert.equal(queue.recordStart(unstartedRun), false);
+  assert.equal(dispatcher.status().starts, 3);
+});
+
+test("a recovered launch cannot deliver its prompt without owning the start receipt", async t => {
+  const f = fixture(t, [row(39)], {
+    async launch({ queue, runId }) {
+      let delivered = false;
+      await runLocalDispatch({ queue, runId, pid: 123, runner: async ({ onSpawn }) => {
+        queue.recover(() => false);
+        onSpawn();
+        delivered = true;
+        return { ok: true, exitCode: 0, stdout: "Unexpected delivery" };
+      } });
+      assert.equal(delivered, false);
+    },
+  });
+  await f.up.dispatcher.tick();
+  assert.equal(f.up.dispatcher.status().lastPoll.decisions[0].reason, "worker_handoff");
+  assert.equal(f.up.dispatcher.status().jobs[0].state, "queued");
+  assert.equal(f.up.dispatcher.status().starts, 0);
+});
+
+test("a pause between worker creation and spawn leaves the assignment queued without spending a start", async t => {
+  const f = fixture(t, [row(63)], {
+    async launch({ queue, runId }) {
+      let blocked = false;
+      let delivered = false;
+      await runLocalDispatch({
+        queue, runId, pid: 123, isBlocked: () => blocked,
+        runner: async ({ onSpawn }) => {
+          blocked = true;
+          onSpawn();
+          delivered = true;
+        },
+      });
+      assert.equal(delivered, false);
+    },
+  });
+  await f.up.dispatcher.tick();
+  const state = f.up.dispatcher.status();
+  assert.equal(state.jobs[0].state, "queued");
+  assert.equal(state.jobs[0].reason, "worker_blocked");
+  assert.equal(state.starts, 0);
 });
 
 test("a restriction added during local preflight prevents the automatic start", async t => {
@@ -195,6 +242,32 @@ test("a restriction added during local preflight prevents the automatic start", 
   assert.deepEqual(f.launches, []);
 });
 
+test("changing the configured worker during preflight invalidates the old authorization", async t => {
+  const f = fixture(t, [row(57)], {
+    preflight() {
+      f.profile.dispatcher.models.antigravity.modelId = "replacement-model";
+      return { ok: true, workerPath: "fake" };
+    },
+  });
+  await f.up.dispatcher.tick();
+  assert.equal(f.up.dispatcher.status().starts, 0);
+  assert.deepEqual(f.launches, []);
+});
+
+test("Juno can recover a previously accepted receipt while new starts are paused", async t => {
+  const f = fixture(t, [row(58, { assignee: "Juno" }), row(59, { assignee: "Juno" })]);
+  const { dispatcher, store } = f.up;
+  await dispatcher.tick();
+  const requestId = randomUUID();
+  const receipt = await dispatcher.acceptJuno("P58", requestId);
+  store.setQueuePaused(true);
+  assert.deepEqual(await dispatcher.acceptJuno("P58", requestId), receipt);
+  assert.deepEqual(dispatcher.junoWork(), { queued: [], running: [receipt] });
+  await assert.rejects(dispatcher.acceptJuno("P59", randomUUID()), { code: "DISPATCH_CONFLICT" });
+  assert.equal(dispatcher.finishJuno(requestId, "Finished while paused.").result, "Finished while paused.");
+  assert.equal(dispatcher.status().starts, 1);
+});
+
 test("daemon polls without a wake and only the Muse connector can accept and finish a Juno row", async t => {
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "aios-dispatch-daemon-"));
   t.after(() => fs.rmSync(profileDir, { recursive: true, force: true }));
@@ -203,11 +276,14 @@ test("daemon polls without a wake and only the Muse connector can accept and fin
     dispatcher: { mode: "live", junoEnabled: true },
   }, { profileDir });
   const board = [
-    ["ID", "Latest note", "Status", "Task", "To", "Order", "Project", "Notes", "Held", "Type"],
+    ["ID", "Latest note", "Status", "Task", "To", "Order", "Project", "Notes", "Held", "Type", "Dispatch"],
     ["P46", "", "Open", "Check quality", "Juno", "1"],
     ["P47", "", "Open", "Review releases", "Juno", "2", "", "", "TRUE"],
     ["P48", "", "Open", "Review policies", "Juno", "3", "", "", "", "Reference"],
     ["P49", "", "Open", "Review reports", "Juno", "4", "", ["rent", "washerssa"].join("")],
+    ["P60", "", "Open", "Do not dispatch until reviewed", "Juno", "5"],
+    ["P61", "", "Open", "Review budgets", "Juno", "6", "", "", "", "", false],
+    ["P62", "", "Open", "Review summaries", "Juno", "7", "", "", "", ["Rent", "Washers"].join("")],
   ];
   let reads = 0;
   const museToken = "fixture-muse-token";
@@ -223,7 +299,7 @@ test("daemon polls without a wake and only the Muse connector can accept and fin
         title: "Tasks", gridProperties: { rowCount: board.length, columnCount: board[0].length },
       } }] };
       assert.equal(tool, "get_spreadsheet_range");
-      assert.equal(args.range, "A1:J5");
+      assert.equal(args.range, "A1:K8");
       reads++;
       return { values: board };
     },
@@ -241,14 +317,16 @@ test("daemon polls without a wake and only the Muse connector can accept and fin
     });
     assert.equal((await post("queue", {}, "fixture-phone-token")).status, 403);
     assert.deepEqual(await (await post("queue", {})).json(), { queued: ["P46"], running: [] });
+    assert.deepEqual(daemon.dispatcher.status().jobs.map(job => job.task_id), ["P46"]);
     const requestId = randomUUID();
     assert.equal((await post("start", { taskId: "P49", requestId })).status, 409);
     const receipt = await (await post("start", { taskId: "P46", requestId })).json();
     assert.equal(receipt.task.id, "P46");
     assert.ok(receipt.startedAt);
-    const finish = await (await post("finish", { requestId, result: "Review finished." })).json();
+    const result = "Review finished. " + "\u0001".repeat(65000);
+    const finish = await (await post("finish", { requestId, result })).json();
     assert.ok(finish.finishedAt >= receipt.startedAt);
-    assert.equal(finish.result, "Review finished.");
+    assert.equal(finish.result, result);
   } finally {
     await daemon.stop();
   }
@@ -268,4 +346,30 @@ test("Juno and local workers share the same cap, and racing Juno accepts produce
   assert.equal(attempts.find(attempt => attempt.status === "rejected").reason.code, "DISPATCH_CONFLICT");
   assert.equal(f.up.dispatcher.status().starts, 6);
   assert.equal(f.up.dispatcher.junoWork().queued.length, 1);
+});
+
+test("a local launch crossing Chicago midnight still occupies a slot on the new day", async t => {
+  const tasks = [row(70), ...Array.from({ length: 6 }, (_, i) => row(i + 71, { assignee: "Juno" }))];
+  const f = fixture(t, tasks, { launch: () => {} });
+  const { dispatcher } = f.up;
+  const workerStore = createStore({ dbPath: f.dbPath, now: f.now });
+  try {
+    const workerQueue = createDispatchQueue(workerStore.db, f.now);
+    f.jump((24 * 60 + 54) * 60 * 1000);
+    await dispatcher.tick();
+    const [runId] = f.launches;
+    const original = workerQueue.beginLocal(runId, 123);
+    assert.equal(original.start_day, chicagoDay(f.now()));
+    f.jump(60 * 1000);
+    assert.notEqual(original.start_day, chicagoDay(f.now()));
+    for (const task of tasks.slice(1, 6)) await dispatcher.acceptJuno(task.id, randomUUID());
+    await assert.rejects(dispatcher.acceptJuno("P76", randomUUID()), { code: "DISPATCH_CONFLICT" });
+    assert.equal(dispatcher.status().starts, 5);
+    assert.equal(workerQueue.recordStart(runId), true);
+    assert.equal(workerQueue.findRun(runId).start_day, chicagoDay(f.now()));
+    assert.equal(dispatcher.status().starts, 6);
+    assert.equal(dispatcher.status().slotsUsed, 6);
+  } finally {
+    workerStore.close();
+  }
 });

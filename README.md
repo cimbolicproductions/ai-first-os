@@ -100,7 +100,8 @@ local CLI must pass the existing version, sign-in, and model preflight before th
 reserves a slot. Local workers return read-only results. The dispatcher shares one limit
 of 6 automatic starts per America/Chicago calendar day across all lanes. It skips held
 rows, standing instructions, references, and excluded project rows. Pending jobs have no
-expiry and need a fresh eligible board row before they can start.
+expiry and need a fresh eligible board row before they can start. Local worker preflight
+also checks that the selected CLI supports the isolation options used for dispatcher runs.
 
 Juno uses the authenticated Muse connector. The Muse OpenAPI exposes
 `getJunoDispatchQueue`, `acceptJunoDispatch`, and `finishJunoDispatch` when the Juno route
@@ -112,8 +113,8 @@ Without a Muse client checking this queue, Juno's rows remain queued.
 On Windows, `aios autostart on` registers the existing per-user sign-in launcher for
 the daemon supervisor. `aios autostart off` removes that registration. The supervisor
 restarts the daemon after a crash. A detached local worker stores its own receipts. The
-dispatcher can reclaim reservations that never reached a worker and records a worker
-that disappeared after launch as interrupted for review. It preserves Juno's accepted
+dispatcher retries work that never received a start receipt. It records an interrupted
+finish receipt when a worker disappears after recording a start. It preserves Juno's accepted
 work for result delivery after a restart.
 
 ## Development & Verification
