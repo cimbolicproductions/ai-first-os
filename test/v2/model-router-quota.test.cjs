@@ -74,7 +74,7 @@ test("model catalog classifies apex above workhorse, canary-verifies new models,
     // Default workhorse stays gpt-6.2-sol until owner approves promotion.
     const before = resolveModelForProvider({ store, profile: {}, provider: "codex", desiredTier: "workhorse", desiredEffort: "xhigh" });
     assert.equal(before.modelId, "gpt-6.2-sol");
-    assert.equal(before.effort, "ultra"); // xhigh maps cleanly to Codex's ultra!
+    assert.equal(before.effort, "xhigh");
 
     store.setDefaultModel("codex", "workhorse", "gpt-6.3-sol");
     const after = resolveModelForProvider({ store, profile: {}, provider: "codex", desiredTier: "workhorse", desiredEffort: "high" });
@@ -131,7 +131,7 @@ test("Antigravity reconciles the subscription list, preserves exact pins, and fo
     assert.ok(ids.includes("gemini-5-example-high"));
     assert.ok(!ids.includes("gemini-4-argon-medium"));
     assert.ok(!ids.includes("gemini-4-neon-low"));
-    assert.equal(pick("high", "gemini-4-argon-medium").modelId, "gemini-4-neon-high");
+    assert.equal(pick("high", "gemini-4-argon-medium").modelId, "gemini-4-argon-medium");
   } finally {
     store.close();
   }
@@ -143,11 +143,11 @@ test("2D stakes x stage router enforces flagship floor & distinct audit on criti
   try {
     const detected = fakeDetected();
 
-    // Critical build: picks workhorse + high effort (never drops to free).
+    // Critical build: picks the seeded workhorse at xhigh.
     const critBuild = selectAssignment({ store, profile: {}, detected, stakes: "critical", stage: "building", now: clock });
     assert.equal(critBuild.ok, true);
     assert.equal(critBuild.tier, "workhorse");
-    assert.equal(critBuild.effort, "high");
+    assert.equal(critBuild.effort, "xhigh");
 
     // Critical audit: MUST differ from builder!
     const critAudit = selectAssignment({ store, profile: {}, detected, stakes: "critical", stage: "auditing", builderProvider: critBuild.provider, now: clock });

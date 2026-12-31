@@ -43,7 +43,11 @@ test("unified daemon serves single responsive UI, enforces auth, runs full chat 
     id: s.id, label: s.label, installed: true, headless: true, outdated: false, signedIn: true, free: s.free === true,
   }));
 
-  const fakeRunner = async ({ provider, prompt, cwd, resultFile, onActivity }) => {
+  const approvedWorkers = new Map();
+  const fakeRunner = async ({ provider, prompt, cwd, resultFile, model, effort, workerPath, onActivity }) => {
+    const approved = approvedWorkers.get(workerPath);
+    assert.deepEqual(approved, { provider, modelId: model, effort, cwd });
+    approvedWorkers.delete(workerPath);
     let payload;
     if (prompt.includes("AI-first OS Intake") && prompt.includes("Can you explain the change?")) {
       assert.match(prompt, /Update main\.js greeting to v2/);
@@ -74,6 +78,11 @@ test("unified daemon serves single responsive UI, enforces auth, runs full chat 
     profileDir,
     vault,
     detect: allSignedIn,
+    preflight: { check({ provider, modelId, effort, cwd }) {
+      const workerPath = `${provider}-fixture-${approvedWorkers.size}`;
+      approvedWorkers.set(workerPath, { provider, modelId, effort, cwd });
+      return { ok: true, workerPath };
+    } },
     runner: fakeRunner,
     listModelsFn: async provider => provider === "antigravity"
       ? ["gemini-4-neon-high", "gemini-4-carbon-medium"] : null,
