@@ -2,6 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const { EventEmitter } = require("node:events");
 const { PassThrough } = require("node:stream");
 const { randomUUID } = require("node:crypto");
@@ -13,9 +14,12 @@ const { classifyProviderFailure } = require("../../lib/v2/quota.cjs");
 
 function fakeProcess({ stdout = "", stderr = "", exitCode = 0 }) {
   const fixture = { args: [], input: "" };
-  fixture.spawn = (file, args) => {
+  fixture.spawn = (file, args, options) => {
     fixture.file = file;
     fixture.args = args;
+    fixture.cwd = options.cwd;
+    const settingsPath = args[args.indexOf("--settings") + 1];
+    if (args.includes("--settings")) fixture.settings = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
     const child = new EventEmitter();
     child.stdin = new PassThrough();
     child.stdout = new PassThrough();
@@ -26,6 +30,7 @@ function fakeProcess({ stdout = "", stderr = "", exitCode = 0 }) {
       child.stderr.end(stderr);
       child.emit("close", exitCode);
     });
+    queueMicrotask(() => child.emit("spawn"));
     return child;
   };
   return fixture;
@@ -102,6 +107,48 @@ test("A zero exit cannot mask Antigravity's headless permission denial", async (
   assert.equal(outcome.failure.kind, "permission_blocked");
   assert.equal(outcome.structured, null);
   assert.equal(classifyProviderFailure("antigravity", "invalid model selection (--model unknown)").kind, "model_unsupported");
+});
+
+test("dispatcher harnesses enforce their connector restrictions before handing over stdin", async () => {
+  for (const provider of ["antigravity", "claude", "codex"]) {
+    const stdout = provider === "antigravity"
+      ? JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "Review complete." } })
+      : "Review complete.";
+    const fixture = fakeProcess({ stdout });
+    const options = readOptions(fixture, provider);
+    let starts = 0;
+    const result = await runHarness({
+      ...options, resultFile: null, blockConnectors: true,
+      onSpawn() {
+        assert.equal(fixture.input, "");
+        starts++;
+      },
+    });
+    assert.equal(starts, 1);
+    assert.equal(result.ok, true);
+    assert.match(fixture.input, /Clarify the owner's request/);
+    if (provider === "antigravity") {
+      assert.ok(fixture.args.includes("--no-server"));
+      assert.deepEqual(fixture.settings.permissions.deny,
+        ["mcp(*)", "command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)"]);
+    } else if (provider === "claude") {
+      assert.ok(fixture.args.includes("--strict-mcp-config"));
+      assert.equal(fixture.args[fixture.args.indexOf("--tools") + 1], "Read,Grep,Glob");
+    } else {
+      assert.ok(fixture.args.includes("--ignore-user-config"));
+      assert.ok(fixture.args.includes("plugins"));
+      assert.notEqual(fixture.cwd, options.cwd);
+      assert.equal(fs.existsSync(fixture.cwd), false);
+    }
+  }
+});
+
+test("an unclassified Antigravity error does not produce a successful receipt", async () => {
+  const stdout = JSON.stringify({ event: "result", result: { status: "ERROR", error: "Internal stream fault" } });
+  const fixture = fakeProcess({ stdout });
+  const result = await runHarness({ ...readOptions(fixture), resultFile: null });
+  assert.equal(result.ok, false);
+  assert.equal(result.exitCode, 1);
 });
 
 test("Missing expected output fails closed even on a clean exit", async () => {

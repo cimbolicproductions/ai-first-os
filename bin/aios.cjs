@@ -20,6 +20,7 @@ const { createPipeline } = require("../lib/v2/pipeline.cjs");
 const { detectHarnesses, listLiveModels } = require("../lib/v2/harnesses.cjs");
 const { refreshModelCatalog, seedBaselineModels } = require("../lib/v2/model-catalog.cjs");
 const { createDaemon } = require("../lib/v2/daemon.cjs");
+const { readDispatcherStatus } = require("../lib/v2/dispatcher.cjs");
 const { createSecretVault } = require("../lib/v2/auth-broker.cjs");
 const { detectGrokBot } = require("../lib/v2/connectors.cjs");
 const { scanDirectoryForSecrets } = require("../lib/keyring.cjs");
@@ -247,6 +248,7 @@ const HELP = [
   "  aios doctor [--json]         Verify Node, SQLite, git, CLIs, vault, and hygiene",
   "  aios init [options]          Initialize or update ~/.aios/profile.json",
   "  aios autostart on|off|status Manage sign-in autostart",
+  "  aios dispatcher status      Inspect board poll decisions, queued work, and receipts",
   "  aios keep-alive              Crash-backoff supervisor for `aios daemon`",
   "",
   "Flags:",
@@ -479,6 +481,17 @@ async function main(argv = process.argv.slice(2)) {
     if (positional[0] === "on") printJson(installAutostart(options));
     else if (positional[0] === "off") printJson(removeAutostart(options));
     else printJson({ installed: isAutostartInstalled(options) });
+    return;
+  }
+
+  if (cmd === "dispatcher" && positional[0] === "status") {
+    const profile = loadProfile({ profileDir: flags.profileDir });
+    const store = createStore({ dbPath: path.join(flags.profileDir, "os.db") });
+    try {
+      printJson(readDispatcherStatus(store, profile, profile.connectors.sheetsSync.boardId));
+    } finally {
+      store.close();
+    }
     return;
   }
 
