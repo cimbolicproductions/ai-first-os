@@ -162,6 +162,26 @@ test("default shadow validates A-J handoffs with title markers, aliases, From an
   assert.deepEqual(lastPoll.terminalRows, []);
 });
 
+test("empty task headings do not supply a spec or acceptance criteria", async t => {
+  const board = realLayoutBoard([
+    ["P1", "Project: main.\nSpec:\nResult recipient: QA", "Codex", "Open", "", 1, "Owner"],
+    ["P2", "Project: main.\nAcceptance criteria:", "Codex", "Open", "", 2, "Owner", "", "", "plan.md"],
+    ["P3", "Project: main. URGENT Spec A:\nReturn the edited report.\nResult recipient: QA", "Codex", "Open", "", 3, "Owner"],
+  ]);
+  const f = fixture(t, [], { ...board, mode: "shadow" });
+  f.profile.projects[0].aliases = ["main"];
+  fs.writeFileSync(path.join(f.workspace, "plan.md"), "Return the edited report for QA.");
+
+  const { tasks } = await board.readBoard({});
+  assert.deepEqual(tasks.map(task => task.specText), [undefined, undefined, "Return the edited report."]);
+  await f.up.dispatcher.tick();
+  assert.deepEqual(f.up.dispatcher.status().lastPoll.decisions.map(({ reason, validationErrors }) => [reason, validationErrors]), [
+    ["bad_handoff", ["missing_spec", "missing_acceptance_criteria"]],
+    ["bad_handoff", ["missing_acceptance_criteria"]],
+    ["would_dispatch", undefined],
+  ]);
+});
+
 test("project fields cannot hide conflicting, protected, held or trial handoffs", async t => {
   const board = realLayoutBoard([
     ["P1", "Project: main. Review notes. [Project: other]", "Gemini", "Open", "Spec: Review notes.", 1, "Owner", "", "", "", "main"],
