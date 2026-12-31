@@ -15,8 +15,20 @@ const { createDaemon } = require("../../lib/v2/daemon.cjs");
 const { saveProfile } = require("../../lib/v2/profile.cjs");
 const { readDispatchBoard, writeDispatchFailure } = require("../../lib/v2/board-status.cjs");
 
+const handoff = {
+  project: "Example project",
+  specText: "Read the current release notes.",
+  acceptanceCriteria: "List the open issues.",
+  resultRecipient: "Owner",
+};
+const handoffNote = [
+  `Project: ${handoff.project}`,
+  `Spec: ${handoff.specText}`,
+  `Acceptance criteria: ${handoff.acceptanceCriteria}`,
+  `Result recipient: ${handoff.resultRecipient}`,
+].join("\n");
 const row = (id, overrides = {}) => ({
-  id: `P${id}`, title: `Review item ${id}`, assignee: "Gemini", status: "Open", order: id, ...overrides,
+  id: `P${id}`, title: `Review item ${id}`, assignee: "Gemini", status: "Open", order: id, ...handoff, ...overrides,
 });
 
 async function discoverAndDispatch(dispatcher) {
@@ -33,7 +45,11 @@ function fixture(t, tasks, { mode = "live", preflight, launch, isAlive = () => f
   const checks = [];
   const launches = [];
   const now = () => at;
-  const profile = { dispatcher: { mode, models: { antigravity: { modelId: "example-model" } }, junoEnabled: true } };
+  const workspace = fs.mkdtempSync(path.join(dir, "project-"));
+  const profile = {
+    projects: [{ name: handoff.project, path: workspace }],
+    dispatcher: { mode, models: { antigravity: { modelId: "example-model" } }, junoEnabled: true },
+  };
   function reopen() {
     store?.close();
     store = createStore({ dbPath, now });
@@ -63,13 +79,13 @@ function fixture(t, tasks, { mode = "live", preflight, launch, isAlive = () => f
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  return { get up() { return up; }, profile, dbPath, checks, launches, reopen, jump: ms => { at += ms; }, now };
+  return { get up() { return up; }, profile, dbPath, workspace, checks, launches, reopen, jump: ms => { at += ms; }, now };
 }
 
 function fakeFailureBoard({ beforeRowRead, onWrite } = {}) {
   const rows = [
     ["ID", "Latest note", "Task", "To", "Status", "Order", "Project", "Notes"],
-    ["P84", "Owner's original note.", "Review item 84", "Gemini", "Open", "84", "", "Review context."],
+    ["P84", "Owner's original note.", "Review item 84", "Gemini", "Open", "84", "", `Review context.\n${handoffNote}`],
   ];
   const writes = [];
   const boardId = "fixture-board";
@@ -102,7 +118,7 @@ function fakeFailureBoard({ beforeRowRead, onWrite } = {}) {
   };
 }
 
-test("shadow records eligible rows and skips held, standing, recurring, reference, protected and duplicate rows", async t => {
+test("shadow lists trial, standing, recurring and reference rows in the backlog", async t => {
   const protectedName = ["Rent", "Washers"].join("");
   const tasks = [
     row(1), row(2, { notes: "Hold until approved" }),
@@ -111,7 +127,11 @@ test("shadow records eligible rows and skips held, standing, recurring, referenc
     row(7, { title: `Review ${protectedName.toLowerCase()}sa` }),
     row(8, { notes: `Discuss ${protectedName.toUpperCase()}` }),
     row(9, { status: "In progress" }), row(10), row(10, { assignee: "Juno" }),
-    ...[83, 363, 364, 367].map(id => row(id)), row(12, { assignee: "Juno" }),
+    row(11, { flags: "Trial", assignee: "" }), row(12, { assignee: "Juno" }),
+    row(13, { title: "Trial: new workflow", status: "Waiting on Dom" }),
+    row(14, { title: "Review free trial billing" }),
+    row(15, { status: "Reference" }), row(16, { notes: "Type: Trial" }),
+    ...[83, 363, 364, 367].map(id => row(id, { status: "Pinned" })),
   ];
   const f = fixture(t, tasks, { mode: undefined });
   delete f.profile.dispatcher.mode;
@@ -120,16 +140,91 @@ test("shadow records eligible rows and skips held, standing, recurring, referenc
   assert.equal(state.mode, "shadow");
   const decisions = Object.fromEntries(state.lastPoll.decisions.map(item => [item.id, item.reason]));
   assert.deepEqual(decisions, {
-    P1: "would_dispatch", P2: "held", P3: "standing_or_reference", P4: "standing_or_reference",
-    P5: "standing_or_reference", P6: "excluded_project", P7: "excluded_project", P8: "excluded_project",
-    P9: "not_open", P10: "duplicate_id", P12: "would_dispatch", P83: "standing_or_reference",
-    P363: "standing_or_reference", P364: "standing_or_reference", P367: "standing_or_reference",
+    P1: "would_dispatch", P2: "held", P6: "excluded_project", P7: "excluded_project", P8: "excluded_project",
+    P9: "not_open", P10: "duplicate_id", P12: "would_dispatch", P14: "would_dispatch",
   });
+  assert.deepEqual(state.lastPoll.backlog.map(({ id, reason }) => [id, reason]), [
+    ["P3", "standing_or_reference"], ["P4", "standing_or_reference"], ["P5", "standing_or_reference"],
+    ["P11", "trial"], ["P13", "trial"], ["P15", "standing_or_reference"], ["P16", "trial"],
+    ["P83", "standing_or_reference"], ["P363", "standing_or_reference"],
+    ["P364", "standing_or_reference"], ["P367", "standing_or_reference"],
+  ]);
   assert.deepEqual(state.jobs, []);
   assert.equal(state.starts, 0);
   assert.equal(f.checks.length, 0);
   assert.equal(f.launches.length, 0);
   assert.deepEqual(f.reopen().dispatcher.status().lastPoll, state.lastPoll);
+});
+
+for (const [label, overrides, error] of [
+  ["missing recipient", { assignee: "" }, "missing_recipient"],
+  ["ambiguous recipient", { assignee: "Any agent" }, "invalid_recipient"],
+  ["multiple recipients", { assignee: "Codex / Claude" }, "invalid_recipient"],
+  ["missing project", { project: "" }, "missing_project"],
+  ["unmapped project", { project: "Unknown project" }, "unmapped_project"],
+  ["missing spec", { specText: "  " }, "missing_spec"],
+  ["missing acceptance criteria", { acceptanceCriteria: "" }, "missing_acceptance_criteria"],
+  ["missing result recipient", { resultRecipient: "" }, "missing_result_recipient"],
+]) {
+  test(`shadow marks a handoff with ${label} without writing the board`, async t => {
+    const f = fixture(t, [row(1, overrides)], {
+      mode: "shadow", writeBoardFailure: () => assert.fail("Shadow must not write to the board"),
+    });
+    await f.up.dispatcher.tick();
+    const { lastPoll, jobs, starts } = f.up.dispatcher.status();
+    const [decision] = lastPoll.decisions;
+    assert.equal(decision.reason, "bad_handoff");
+    assert.deepEqual(decision.validationErrors, [error]);
+    assert.deepEqual(lastPoll.failureReports, []);
+    assert.deepEqual([jobs.length, starts, f.checks.length, f.launches.length], [0, 0, 0, 0]);
+  });
+}
+
+test("live marks an unavailable workspace on its first poll and can pick it up once repaired", async t => {
+  const task = row(1, { specText: "", specFile: "plan.md", assignee: "Gemini/Antigravity" });
+  let writes = 0;
+  const f = fixture(t, [task], { writeBoardFailure: () => { writes++; } });
+  const { dispatcher } = f.up;
+  const badPath = path.join(f.workspace, "missing");
+  f.profile.projects[0].path = badPath;
+  await dispatcher.tick();
+  const [decision] = dispatcher.status().lastPoll.decisions;
+  assert.deepEqual(decision, {
+    id: "P1", agent: "antigravity", reason: "bad_handoff", validationErrors: ["project_path_unavailable"],
+  });
+  assert.deepEqual([dispatcher.status().jobs.length, f.checks.length, f.launches.length], [0, 0, 0]);
+  fs.writeFileSync(badPath, "Not a directory");
+  await dispatcher.tick();
+  assert.deepEqual(dispatcher.status().lastPoll.decisions, [decision]);
+  f.profile.projects[0].path = f.workspace;
+  await discoverAndDispatch(dispatcher);
+  assert.equal(dispatcher.status().lastPoll.decisions[0].reason, "worker_handoff");
+  assert.equal(f.checks[0].cwd, f.workspace);
+  assert.equal(writes, 0);
+});
+
+test("local dispatch and Juno acceptance recheck validation after discovery", async t => {
+  const tasks = [row(1), row(2, { assignee: "Juno" })];
+  const f = fixture(t, tasks, {
+    preflight() {
+      tasks[0].acceptanceCriteria = "";
+      return { ok: true, workerPath: "fake-worker" };
+    },
+  });
+  const { dispatcher } = f.up;
+  await dispatcher.tick();
+  assert.deepEqual(dispatcher.junoWork().queued, ["P2"]);
+  tasks[1].resultRecipient = "";
+  await assert.rejects(dispatcher.acceptJuno("P2", randomUUID()), { code: "DISPATCH_CONFLICT" });
+  assert.deepEqual(dispatcher.status().lastPoll.decisions.find(item => item.id === "P2").validationErrors, ["missing_result_recipient"]);
+  assert.deepEqual(dispatcher.junoWork().queued, []);
+  await dispatcher.tick();
+  assert.deepEqual(dispatcher.status().lastPoll.decisions.map(item => item.validationErrors), [
+    ["missing_acceptance_criteria"], ["missing_result_recipient"],
+  ]);
+  assert.deepEqual(dispatcher.junoWork().queued, []);
+  assert.equal(dispatcher.status().starts, 0);
+  assert.equal(f.launches.length, 0);
 });
 
 test("shadow uses a full paged fallback when a canonical Tasks header has additional dispatch columns", async t => {
@@ -140,7 +235,7 @@ test("shadow uses a full paged fallback when a canonical Tasks header has additi
     ["P1", "Review the release", "Gemini", "Open", "", "1", "", "", "", "", "manual"],
     ["P2", "Review a draft", "Gemini", "Open", "", "2", "", "", "", "", "", ["Rent", "Washers"].join("")],
   ];
-  const last = [["P3", "Review docs", "Gemini", "Open"]];
+  const last = [["P3", "Review docs", "Gemini", "Open", handoffNote]];
   let directMetadataReads = 0;
   const directSheets = { forBoard: () => ({
     async getMetadata() { directMetadataReads++; return metadata; },
@@ -165,9 +260,9 @@ test("shadow uses a full paged fallback when a canonical Tasks header has additi
 test("coalesced ticks read one Tasks snapshot for discovery and each live dispatch cycle", async t => {
   const board = [
     ["ID", "Task", "To", "Status", "Latest note", "Order", "From", "Updated", "Created", "Spec file"],
-    ["P1", "Check release", "Gemini", "Open", "", "1"],
-    ["P2", "Review docs", "Gemini", "Open", "", "2"],
-    ["P3", "Review intake", "Gemini", "Open", "", "3"],
+    ["P1", "Check release", "Gemini", "Open", handoffNote, "1"],
+    ["P2", "Review docs", "Gemini", "Open", handoffNote, "2"],
+    ["P3", "Review intake", "Gemini", "Open", handoffNote, "3"],
   ];
   let snapshots = 0;
   let pages = 0;
@@ -387,6 +482,9 @@ test("classified failures resume a saved checkpoint across restart and count eac
   await dispatcher.tick();
   await dispatcher.tick();
   assert.equal(prompts.length, 3);
+  assert.ok(prompts[0].includes(`Spec text:\n${handoff.specText}`));
+  assert.ok(prompts[0].includes(`Acceptance criteria:\n${handoff.acceptanceCriteria}`));
+  assert.ok(prompts[0].includes(`Result recipient: ${handoff.resultRecipient}`));
   assert.match(prompts[1], /Resume.*checkpoint/i);
   assert.ok(prompts[1].includes(failureReason));
   assert.match(prompts[1], /Completed the document inventory\./);
@@ -399,7 +497,7 @@ test("classified failures resume a saved checkpoint across restart and count eac
   assert.ok(board.rows[1][1].startsWith("Owner's original note.\n\n"));
   assert.equal(board.rows[1][1].split(failureReason).length, 4);
   assert.equal(board.rows[1][4], "Open");
-  assert.equal(board.rows[1][7], "Review context.");
+  assert.equal(board.rows[1][7], `Review context.\n${handoffNote}`);
 });
 
 test("pending failures survive a switch to shadow and a newly excluded row is never written", async t => {
@@ -587,10 +685,11 @@ test("daemon polls without a wake and only the Muse connector can accept and fin
   saveProfile({
     connectors: { muse: { enabled: true }, sheetsSync: { boardId: "fixture-board" } },
     dispatcher: { mode: "live", junoEnabled: true },
+    projects: [{ name: handoff.project, path: profileDir }],
   }, { profileDir });
   const board = [
     ["ID", "Latest note", "Status", "Task", "To", "Order", "Project", "Notes", "Held", "Type", "Dispatch"],
-    ["P46", "", "Open", "Check quality", "Juno", "1"],
+    ["P46", handoffNote, "Open", "Check quality", "Juno", "1"],
     ["P47", "", "Open", "Review releases", "Juno", "2", "", "", "TRUE"],
     ["P48", "", "Open", "Review policies", "Juno", "3", "", "", "", "Reference"],
     ["P49", "", "Open", "Review reports", "Juno", "4", "", ["rent", "washerssa"].join("")],
@@ -636,6 +735,9 @@ test("daemon polls without a wake and only the Muse connector can accept and fin
     assert.equal((await post("start", { taskId: "P49", requestId })).status, 409);
     const receipt = await (await post("start", { taskId: "P46", requestId })).json();
     assert.equal(receipt.task.id, "P46");
+    assert.equal(receipt.task.specText, handoff.specText);
+    assert.equal(receipt.task.acceptanceCriteria, handoff.acceptanceCriteria);
+    assert.equal(receipt.task.resultRecipient, handoff.resultRecipient);
     assert.ok(receipt.startedAt);
     const result = "Review finished. " + "\u0001".repeat(65000);
     const finish = await (await post("finish", { requestId, result })).json();

@@ -82,9 +82,10 @@ different execution paths.
 ## Always-on Board Dispatcher
 
 When the v2 daemon has a board ID, it polls the Tasks tab at startup and every minute. The
-default is shadow mode. Use `aios dispatcher status` to see the latest decisions and any
-previously saved jobs and receipts. Shadow mode simulates up to 6 starts in board order
-without probing models or contacting recipients. `dispatcher.mode: "off"` disables polling.
+default is shadow mode. Use `aios dispatcher status` to see the latest decisions, the
+`lastPoll.backlog` listing, and any previously saved jobs and receipts. Shadow mode simulates
+up to 6 starts in board order without probing models, contacting recipients, or writing the
+board. `dispatcher.mode: "off"` disables polling.
 
 To enable live pickup, add the following to the private profile and restart the daemon.
 The legacy bridge and any other automated board consumers must be out of service before
@@ -94,6 +95,18 @@ and these headers: ID, Task, To, Status, Latest note, Order, From, Updated, Crea
 Codex MCP reads the full legacy layout when the grid has a different width so the dispatcher can
 check any extra columns for holds and project exclusions. Put holds and standing instructions
 in the task text, status, or Latest note on the ten-column layout.
+
+For a dispatchable handoff, put one supported agent in `To`. Supply a `Project` that
+identifies one configured project by name, alias, repo, or exact path. The mapped path must
+be an existing directory. Provide a `Spec file` reference or `Spec` text, plus
+`Acceptance criteria` and `Result recipient`. Use dedicated columns if present, or
+put those labels on separate lines in Latest note followed by a colon and the value.
+`Spec` and `Acceptance criteria` can continue on the following lines.
+
+An invalid handoff appears as `bad_handoff` with `validationErrors` in the latest poll.
+The validation mark is local in both modes. Trial, reference, and standing rows appear
+in the backlog. Mark a trial with `Trial` in the Type column or prefix the task with
+`Trial:` on the ten-column layout.
 
 ```json
 {
@@ -111,7 +124,7 @@ Add exact `claude` or `codex` models under `models` to dispatch their rows as we
 local CLI must pass the existing version, sign-in, and model preflight before the dispatcher
 reserves a slot. Local workers return read-only results. The dispatcher shares one limit
 of 6 automatic starts per America/Chicago calendar day across all lanes. It skips held
-rows, standing instructions, references, and excluded project rows. Pending jobs have no
+rows and excluded project rows. Pending jobs have no
 expiry and need a fresh eligible board row before they can start. The dispatcher discovers local candidates
 in one poll and runs their preflight before loading the next poll's snapshot, so it can check for board changes
 made during preflight. Preflight also checks that the selected CLI supports the dispatcher's isolation options.

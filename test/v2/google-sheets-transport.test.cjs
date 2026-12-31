@@ -71,6 +71,35 @@ test("direct Tasks reads project A–J, page past empty ranges, and reuse the OA
   assert.deepEqual(f.tokenRequests.map(body => body.get("grant_type")), ["refresh_token"]);
 });
 
+test("dispatcher reads multiline handoff fields from notes and supports dedicated columns", async () => {
+  const notes = [
+    "Project: Example project",
+    "Spec:",
+    "- Review the latest report.",
+    "Acceptance criteria:",
+    "- Flag all incomplete entries.",
+    "Result recipient: Example owner",
+  ].join("\n");
+  const first = ["P9", "Review report", "Gemini", "Open", notes];
+  const second = ["P10", "Review notes", "Claude", "Open", "Spec: Old instructions", 2, "", "", "", "plan.md",
+    "Second project", "Use the new instructions.", "List open questions.", "Second owner", true];
+  const headers = [...header, "Project", "Spec text", "Acceptance criteria", "Result recipient", "Trial"];
+  const callGoogleDrive = async (tool, args) => {
+    if (tool === "get_spreadsheet_metadata") return { sheets: [tab("Tasks", 3, headers.length)] };
+    assert.equal(tool, "get_spreadsheet_range");
+    assert.equal(args.range, "A1:O3");
+    return { values: [headers, first, second] };
+  };
+  const { tasks } = await readDispatchBoard({ boardId, callGoogleDrive });
+  assert.deepEqual(tasks.map(({ project, specFile, specText, acceptanceCriteria, resultRecipient, flags }) =>
+    ({ project, specFile, specText, acceptanceCriteria, resultRecipient, flags })), [
+    { project: "Example project", specFile: undefined, specText: "- Review the latest report.",
+      acceptanceCriteria: "- Flag all incomplete entries.", resultRecipient: "Example owner", flags: "" },
+    { project: "Second project", specFile: "plan.md", specText: "Use the new instructions.",
+      acceptanceCriteria: "List open questions.", resultRecipient: "Second owner", flags: "trial" },
+  ]);
+});
+
 test("a direct task lookup searches the archive past row 2000 within columns A-J", async () => {
   const f = fakeGoogle(url => {
     if (!url.pathname.includes("/values/")) return Response.json({ sheets: [tab("Tasks", 2), tab("Done", 2001, 26)] });
