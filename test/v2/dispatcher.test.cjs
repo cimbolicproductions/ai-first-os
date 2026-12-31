@@ -83,24 +83,31 @@ function fixture(t, tasks, { mode = "live", preflight, launch, isAlive = () => f
   return { get up() { return up; }, profile, dbPath, workspace, checks, launches, reopen, jump: ms => { at += ms; }, now };
 }
 
-function realLayoutBoard(rows, { beforeRowRead, onWrite } = {}) {
+function realLayoutBoard(rows, { beforeRowRead, onWrite, extraColumns = [] } = {}) {
   const headers = ["ID", "Task", "To", "Status", "Latest note", "Order", "From", "Updated", "Created", "Spec file"];
   const tabs = {
-    Tasks: { sheetId: 14, cells: [headers, ...rows] },
-    Done: { sheetId: 15, cells: [[...headers, "What was asked", "What was completed", "Done by", "Completed"]] },
+    Tasks: { sheetId: 14, cells: [[...headers, ...extraColumns], ...rows] },
+    Done: { sheetId: 15, cells: [[...headers, "What was asked", "What was completed", "Done by", "Completed in CT"]] },
   };
   const writes = [];
   const boardId = "fixture-board";
+  function readRange({ sheet_name, range }) {
+    const [, start, last, end] = /^A(\d+):([A-Z])(\d+)$/.exec(range);
+    return { values: tabs[sheet_name].cells.slice(Number(start) - 1, Number(end))
+      .map(row => row.slice(0, last.charCodeAt(0) - 64)) };
+  }
   async function callGoogleDrive(tool, args) {
     assert.equal(args.spreadsheet_id, boardId);
     if (tool === "get_spreadsheet_metadata") return { sheets: Object.entries(tabs).map(([title, { sheetId, cells }]) => ({
       properties: { title, sheetId, gridProperties: { rowCount: cells.length, columnCount: cells[0].length } },
     })) };
     if (tool === "get_spreadsheet_range") {
-      const [, start, last, end] = /^A(\d+):([JN])(\d+)$/.exec(args.range);
-      if (args.sheet_name === "Tasks" && start !== "1") beforeRowRead?.(tabs.Tasks.cells);
-      return { values: tabs[args.sheet_name].cells.slice(Number(start) - 1, Number(end))
-        .map(row => row.slice(0, last === "J" ? 10 : 14)) };
+      if (args.sheet_name === "Tasks" && !args.range.startsWith("A1:")) beforeRowRead?.(tabs.Tasks.cells, [args.range]);
+      return readRange(args);
+    }
+    if (tool === "get_spreadsheet_ranges") {
+      beforeRowRead?.(tabs.Tasks.cells, args.ranges.filter(range => range.sheet_name === "Tasks").map(range => range.range));
+      return { valueRanges: args.ranges.map(readRange) };
     }
     assert.equal(tool, "batch_update_spreadsheet");
     const [{ appendCells }, ...deletes] = args.requests;
@@ -120,7 +127,7 @@ function realLayoutBoard(rows, { beforeRowRead, onWrite } = {}) {
     return {};
   }
   const board = { boardId, callGoogleDrive };
-  return { tabs, writes, readBoard: options => readDispatchBoard({ ...board, ...options }),
+  return { ...board, tabs, writes, readBoard: options => readDispatchBoard({ ...board, ...options }),
     writeBoardArchive: options => archiveDispatchRows({ ...board, ...options }) };
 }
 
@@ -145,6 +152,7 @@ test("default shadow validates A-J handoffs with title markers, aliases, From an
   const { tasks } = await board.readBoard({});
   assert.equal(tasks[0].project, "sample-3.0");
   assert.equal(tasks[1].project, "example-site");
+  assert.equal(tasks[1].from, "Juno");
   assert.equal(tasks[1].resultRecipient, "Juno");
   assert.equal(tasks[3].resultRecipient, "QA");
   assert.equal(tasks[6].project, "sample-3.0");
@@ -157,6 +165,33 @@ test("default shadow validates A-J handoffs with title markers, aliases, From an
     ["P7", "not_open", undefined], ["P8", "would_dispatch", undefined], ["P9", "would_dispatch", undefined],
   ]);
   assert.deepEqual([jobs.length, starts, f.checks.length, f.launches.length, board.writes.length], [0, 0, 0, 0, 0]);
+});
+
+test("project fields cannot hide conflicting, protected, held or trial handoffs", async t => {
+  const board = realLayoutBoard([
+    ["P1", "Project: main. Review notes. [Project: other]", "Gemini", "Open", "Spec: Review notes.", 1, "Owner", "", "", "", "main"],
+    ["P2", "Project: main. Review notes. [Project: protected-alias]", "Gemini", "Done", "Finished.", 2, "Owner", "", "", "", "main"],
+    ["P3", "Project: main. Hold until the report arrives.", "Gemini", "Open", "Spec: Review notes.", 3, "Owner"],
+    ["P4", "Project: main. Trial: Review notes.", "Gemini", "Open", "Spec: Review notes.", 4, "Owner"],
+    ["P5", "Project: main. Review notes.", "Gemini", "Open", "Project: other\nSpec: Review notes.", 5, "Owner"],
+    ["P6", "Project: main.\nResult recipient: Owner", "Gemini", "Open", "Spec: Review notes.", 6, "Owner"],
+    ["P7", "Project: main. Revision", "Gemini", "Open", "", 7, "Owner", "", "", "empty.md"],
+  ], { extraColumns: ["Project"] });
+  const f = fixture(t, [], { ...board, mode: "shadow" });
+  f.profile.projects[0].aliases = ["main"];
+  f.profile.projects.push({ name: "Other", path: f.workspace },
+    { name: ["Rent", "Washers", "SA"].join(""), aliases: ["protected-alias"], path: f.workspace });
+  fs.writeFileSync(path.join(f.workspace, "empty.md"), "");
+  await f.up.dispatcher.tick();
+  const { lastPoll } = f.up.dispatcher.status();
+  assert.deepEqual(lastPoll.decisions.map(({ id, reason }) => [id, reason]), [
+    ["P1", "bad_handoff"], ["P2", "excluded_project"], ["P3", "held"],
+    ["P5", "bad_handoff"], ["P6", "bad_handoff"], ["P7", "bad_handoff"],
+  ]);
+  assert.deepEqual(lastPoll.backlog.map(({ id, reason }) => [id, reason]), [["P4", "trial"]]);
+  assert.deepEqual(lastPoll.decisions[0].validationErrors, ["ambiguous_project"]);
+  assert.deepEqual(lastPoll.decisions[3].validationErrors, ["ambiguous_project"]);
+  assert.deepEqual(board.writes, []);
 });
 
 test("live Rule 14 moves completed and canceled rows with Central Time and skips protected rows", async t => {
@@ -212,12 +247,29 @@ test("an unconfirmed archive write stays held across restarts", async t => {
   });
   const f = fixture(t, [], board);
   await f.up.dispatcher.tick();
+  board.tabs.Tasks.cells.push(["P2", "Another complete review", "Codex", "Done"]);
   const { dispatcher } = f.reopen();
   await dispatcher.tick();
   assert.equal(board.writes.length, 1);
-  assert.equal(board.tabs.Tasks.cells.length, 2);
+  assert.equal(board.tabs.Tasks.cells.length, 3);
   assert.equal(board.tabs.Done.cells.length, 1);
-  assert.deepEqual(dispatcher.status().lastPoll.archiveWriteErrors, [{ id: "P1", code: "BOARD_ARCHIVE_UNCONFIRMED" }]);
+  assert.deepEqual(dispatcher.status().lastPoll.archiveWriteErrors, [
+    { id: "P1", code: "BOARD_ARCHIVE_UNCONFIRMED" }, { id: "P2", code: "BOARD_ARCHIVE_UNCONFIRMED" },
+  ]);
+});
+
+test("archive verifies candidate coordinates together when a protected row moves during verification", async t => {
+  const first = ["P1", "Review report", "Claude", "Done"];
+  const second = ["P2", "Cancel a review", "Codex", "Canceled"];
+  const protectedRow = ["P3", `Review ${["Rent", "Washers", "SA"].join("")}`, "Claude", "Done"];
+  const board = realLayoutBoard([first, second, protectedRow], { beforeRowRead(rows, ranges) {
+    if (ranges.includes("A3:J3")) [rows[1], rows[3]] = [rows[3], rows[1]];
+  } });
+  const f = fixture(t, [], board);
+  await f.up.dispatcher.tick();
+  assert.deepEqual(board.tabs.Tasks.cells.slice(1), [protectedRow, first]);
+  assert.deepEqual(board.tabs.Done.cells.slice(1).map(row => row[0]), ["P2"]);
+  assert.deepEqual(f.up.dispatcher.status().lastPoll.archiveWriteErrors, [{ id: "P1", code: "BOARD_ROW_UNAVAILABLE" }]);
 });
 
 test("archive skips IDs already present in Done and rechecks live mode before a write", async t => {
@@ -957,6 +1009,51 @@ test("Juno can recover a previously accepted receipt while new starts are paused
   await assert.rejects(dispatcher.acceptJuno("P59", randomUUID()), { code: "DISPATCH_CONFLICT" });
   assert.equal(dispatcher.finishJuno(requestId, "Finished while paused.").result, "Finished while paused.");
   assert.equal(dispatcher.status().starts, 1);
+});
+
+test("starting the daemon in default shadow never invokes a board writer or worker preflight", async t => {
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "aios-dispatch-shadow-"));
+  t.after(() => fs.rmSync(profileDir, { recursive: true, force: true }));
+  const open = ["P1", "Project: Example project. Spec: Review the report.", "Gemini", "Open", "", 1, "Owner"];
+  const completed = ["P2", "Completed review", "Claude", "Completed"];
+  const canceled = ["P3", "Superseded review", "Codex", "Canceled"];
+  const invalid = ["P4", "Incomplete handoff", "Gemini", "Open"];
+  const board = realLayoutBoard([open, completed, canceled, invalid]);
+  saveProfile({
+    connectors: { sheetsSync: { boardId: board.boardId, enabled: true } },
+    dispatcher: { models: { antigravity: { modelId: "example-model" } } },
+    projects: [{ name: handoff.project, path: profileDir }],
+  }, { profileDir });
+  const calls = [];
+  let polls = 0;
+  let preflights = 0;
+  const daemon = createDaemon({
+    profileDir, dispatcherPollMs: 10,
+    vault: { get: () => "fixture-phone-token", set: () => assert.fail("Unexpected secret write") },
+    listModelsFn: async () => [],
+    preflight: { check() { preflights++; return { ok: true, workerPath: "fixture" }; } },
+    callGoogleDrive(tool, args) {
+      calls.push({ tool, args });
+      if (tool === "get_spreadsheet_range" && args.sheet_name === "Tasks") polls++;
+      return board.callGoogleDrive(tool, args);
+    },
+  });
+  try {
+    await daemon.start({ port: 0 });
+    for (let i = 0; i < 50 && polls < 3; i++) await wait(10);
+    await daemon.dispatcher.tick();
+    assert.ok(polls >= 3, "The daemon should exercise its automatic poller");
+    assert.deepEqual(await daemon.sheetSync.syncOnce(), { synced: false, reason: "BOARD_READ_ONLY" });
+    const { mode, lastPoll, jobs, starts } = daemon.dispatcher.status();
+    assert.equal(mode, "shadow");
+    assert.deepEqual(lastPoll.decisions.map(({ reason }) => reason), ["would_dispatch", "not_open", "not_open", "bad_handoff"]);
+    assert.deepEqual([jobs.length, starts, preflights, board.writes.length], [0, 0, 0, 0]);
+    assert.equal(calls.some(({ tool, args }) => tool === "batch_update_spreadsheet" || args.sheet_name === "Done"), false);
+    assert.deepEqual(board.tabs.Tasks.cells.slice(1), [open, completed, canceled, invalid]);
+    assert.equal(board.tabs.Done.cells.length, 1);
+  } finally {
+    await daemon.stop();
+  }
 });
 
 test("daemon polls without a wake and only the Muse connector can accept and finish a Juno row", async t => {

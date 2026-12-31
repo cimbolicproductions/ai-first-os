@@ -62,6 +62,7 @@ test("direct Tasks reads project A–J, page past empty ranges, and reuse the OA
   assert.equal(limited, false);
   assert.deepEqual(tasks.map(entry => entry.id), ["P7", "P8"]);
   assert.equal(tasks[0].specFile, "plan.md");
+  assert.equal(tasks[0].from, "Juno");
   assert.equal(tasks[0].resultRecipient, "Juno");
   assert.equal(tasks[0].notes, "Line one\nLine two");
   assert.equal(tasks[0].order, 3);
@@ -123,7 +124,7 @@ test("a direct task lookup searches the archive past row 2000 and includes Done 
     if (!url.pathname.includes("/values/")) return Response.json({ sheets: [tab("Tasks", 2), tab("Done", 2001, 26)] });
     const range = decodeURIComponent(url.pathname.split("/values/")[1]);
     if (range === "'Tasks'!A1:J2") return values(range, [header, task]);
-    if (range === "'Done'!A1:N500") return values(range, [[...header, "What was asked", "What was completed", "Done by", "Completed"]]);
+    if (range === "'Done'!A1:N500") return values(range, [[...header, "What was asked", "What was completed", "Done by", "Completed in CT"]]);
     if (range === "'Done'!A2001:N2001") return values(range, [["P8", "Archived work", "Codex", "Done", "", "", "", "", "", "",
       "Check the release notes", "Flagged three gaps", "Claude", "12/30/2026, 08:04:05 PM CST"]]);
     return values(range);
