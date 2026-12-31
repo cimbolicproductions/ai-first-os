@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createCodexSheetTransport } = require("../lib/codex-sheet-transport.cjs");
 
-test("the connected Sheets transport keeps writes literal and scoped to the requested cells", async () => {
+test("the connected Sheets transport appends literal values to the requested tab", async () => {
   const calls = [];
   const transport = createCodexSheetTransport({ boardId: "board-fixture" }, async (tool, args) => {
     calls.push([tool, args]);
@@ -13,12 +13,10 @@ test("the connected Sheets transport keeps writes literal and scoped to the requ
   });
   assert.deepEqual(await transport.readRange("Tasks", "A1:A1"), [["ID"]]);
   await transport.appendRows(4, [["P1", "=1+1"]]);
-  await transport.updateCells(4, 3, [{ column: 1, value: "=2+2" }]);
   assert.ok(calls.every(([, args]) => args.spreadsheet_id === "board-fixture"));
-  assert.equal(calls[1][1].requests[0].appendCells.rows[0].values[1].userEnteredValue.stringValue, "=1+1");
-  const update = calls[2][1].requests[0].updateCells;
-  assert.deepEqual(update.range, { sheetId: 4, startRowIndex: 3, endRowIndex: 4, startColumnIndex: 1, endColumnIndex: 2 });
-  assert.equal(update.rows[0].values[0].userEnteredValue.stringValue, "=2+2");
+  const { appendCells } = calls[1][1].requests[0];
+  assert.equal(appendCells.sheetId, 4);
+  assert.equal(appendCells.rows[0].values[1].userEnteredValue.stringValue, "=1+1");
 });
 
 

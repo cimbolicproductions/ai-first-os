@@ -108,12 +108,10 @@ defaults to `From`. Use dedicated columns where available or put explicit handof
 labels on separate lines in Latest note. `Spec` and `Acceptance criteria` can span lines.
 
 An invalid handoff appears as `bad_handoff` with `validationErrors` in the latest poll.
-Live mode also appends a validation note to `Latest note` after checking the row again.
-`lastPoll.validationWriteErrors` lists marks the dispatcher could not record on the board.
-In live mode, the dispatcher moves rows marked Done, Completed, or Canceled to Done
-under board rule 14. The move fills columns K–N with the requested work, completion
-summary, agent and Central Time observed by the dispatcher. `lastPoll.archiveWriteErrors`
-lists rows it could not move. Excluded project rows stay on the board as received.
+Live dispatch records worker failures locally. It leaves Done, Completed, and Canceled
+rows in Tasks and lists them in `lastPoll.terminalRows`. Google Sheets cannot make a
+positional write conditional on row identity, so the dispatcher leaves row notes and
+automatic archiving disabled. Task lookups still read completion details in Done columns K-N.
 Trial, reference, and standing rows appear in the backlog. Mark a trial with `Trial` in the Type column or prefix the task with
 `Trial:` on the ten-column layout.
 
