@@ -132,7 +132,9 @@ failure can retry the saved checkpoint twice. Each start counts toward the daily
 through fresh preflight. The startup watchdog allows 2 minutes for the first output. Active
 `xhigh` planning gets a 10-minute window since the latest output, capped at 20 minutes total.
 The dispatcher holds unconfirmed external actions for review and records the failure in
-`aios dispatcher status`. Juno's accepted work stays available for result delivery after a restart.
+`aios dispatcher status`. In live mode it also adds each failure reason to the matching task's
+Latest note. It preserves existing text and checks the note for the run receipt if a write is
+unconfirmed. Juno's accepted work stays available for result delivery after a restart.
 
 ## Development & Verification
 
