@@ -9,7 +9,7 @@ const { randomUUID } = require("node:crypto");
 const { createStore } = require("../../lib/v2/store.cjs");
 const { createPipeline } = require("../../lib/v2/pipeline.cjs");
 const { createBoardWakeBridge } = require("../../lib/v2/board-wake.cjs");
-const { createPreflight, resolveNewestCli } = require("../../lib/v2/preflight.cjs");
+const { createPreflight, resolveCliCandidates } = require("../../lib/v2/preflight.cjs");
 const { seedBaselineModels, resolveModelForProvider } = require("../../lib/v2/model-catalog.cjs");
 
 const codexModel = "gpt-6.2-sol";
@@ -30,27 +30,51 @@ test("CLI resolution compares installed versions and favors the newer registered
     locateDesktop: () => [desktop],
     readVersion: async binary => versions.get(binary),
   };
-  assert.deepEqual(await resolveNewestCli({ provider: "codex", modelId: codexModel }, dependencies),
-    { workerPath: desktop, version: "0.180.0-alpha.5.1" });
+  assert.deepEqual(await resolveCliCandidates({ provider: "codex" }, dependencies), [
+    { workerPath: desktop, version: "0.180.0-alpha.5.1" }, { workerPath: global, version: "0.147.0" },
+  ]);
   versions.set(desktop, null);
-  assert.deepEqual(await resolveNewestCli({ provider: "codex", modelId: codexModel }, dependencies),
-    { workerPath: global, version: "0.147.0" });
+  assert.deepEqual(await resolveCliCandidates({ provider: "codex" }, dependencies),
+    [{ workerPath: global, version: "0.147.0" }]);
+  assert.deepEqual(await resolveCliCandidates({ provider: "codex" }, { ...dependencies, platform: "linux",
+    locateDesktop: () => assert.fail("Non-Windows hosts never discover WindowsApps"),
+  }), [{ workerPath: global, version: "0.147.0" }]);
+  assert.deepEqual(await resolveCliCandidates({ provider: "codex", workerPath: global }, {
+    ...dependencies, locateDesktop: () => assert.fail("An explicit path must take precedence"),
+    locateCandidates: () => assert.fail("An explicit path must take precedence"),
+  }), [{ workerPath: global, version: "0.147.0" }]);
 });
 
 test("Claude uses the newest installed CLI and rejects a CLI below the metadata minimum", async t => {
   const store = createStore({ dbPath: ":memory:" });
   t.after(() => store.close());
-  const newest = await resolveNewestCli({ provider: "claude", modelId: "claude-opus-5-6" }, {
+  const candidates = await resolveCliCandidates({ provider: "claude" }, {
     locateCandidates: () => ["global-claude", "native-claude"],
     readVersion: binary => binary === "global-claude" ? "2.1.99 (Claude Code)" : "2.1.320 (Claude Code)",
   });
-  assert.deepEqual(newest, { workerPath: "native-claude", version: "2.1.320" });
+  assert.deepEqual(candidates[0], { workerPath: "native-claude", version: "2.1.320" });
   const preflight = createPreflight({
     store,
     resolveCli: () => ({ workerPath: "global-claude", version: "2.1.99" }),
     probeAuth: () => assert.fail("An old CLI should be rejected before checking auth"),
   });
   assert.equal((await preflight.check({ provider: "claude", modelId: "claude-opus-5-6" })).code, "CLI_OUTDATED");
+});
+
+test("an incompatible newer CLI falls back to an older CLI with the same model and effort", async t => {
+  const store = createStore({ dbPath: ":memory:" });
+  t.after(() => store.close());
+  const checked = [];
+  const preflight = createPreflight({ store,
+    resolveCli: () => [{ workerPath: desktop, version: "0.180.0" }, { workerPath: global, version: "0.147.0" }],
+    probeAuth: () => true,
+    probeModel({ workerPath, modelId, effort }) {
+      checked.push({ workerPath, modelId, effort });
+      return workerPath === global;
+    },
+  });
+  assert.equal((await preflight.check({ provider: "codex", modelId: codexModel, effort: "xhigh" })).workerPath, global);
+  assert.deepEqual(checked, [desktop, global].map(workerPath => ({ workerPath, modelId: codexModel, effort: "xhigh" })));
 });
 
 test("auth failure blocks the pipeline and wake starts, notifies once across store reopen, and recovers", async t => {
@@ -63,7 +87,6 @@ test("auth failure blocks the pipeline and wake starts, notifies once across sto
   });
   let signedIn = false;
   let executions = 0;
-  let dailyStarts = 0;
   const notices = [];
   const makePreflight = () => createPreflight({
     store,
@@ -95,28 +118,49 @@ test("auth failure blocks the pipeline and wake starts, notifies once across sto
     platform: "win32",
     beforeWake: ({ taskId }) => preflight.check({ taskId, provider: "codex", modelId: codexModel, effort: "xhigh" }),
   });
-  const wake = async () => {
-    const receipt = await bridge.dispatch({ taskId: "P1", agent: "Codex", requestId: randomUUID() },
-      async () => ({ assignee: "Codex" }));
-    // The external watcher consumes a daily start after receiving a wake.
-    assert.equal(fs.readdirSync(queueDir).length, 1);
-    dailyStarts++;
-    return receipt;
-  };
+  const wake = () => bridge.dispatch({ taskId: "P1", agent: "Codex", requestId: randomUUID() },
+    async () => ({ assignee: "Codex" }));
   await assert.rejects(wake(), { code: "AUTH_REQUIRED" });
   store.close();
   store = createStore({ dbPath });
   preflight = makePreflight();
   await assert.rejects(wake(), { code: "AUTH_REQUIRED" });
-  assert.equal(dailyStarts, 0);
   assert.deepEqual(fs.readdirSync(queueDir), []);
   assert.deepEqual(notices.map(event => event.provider), ["codex"]);
 
   signedIn = true;
   assert.equal((await wake()).result, "QUEUED");
-  assert.equal(dailyStarts, 1);
+  assert.equal(fs.readdirSync(queueDir).length, 1);
   assert.equal(store.getQuota("codex").status, "available");
   assert.equal(notices.length, 1);
+});
+
+test("a newer auth failure survives a stale success and does not emit another notice", async t => {
+  const store = createStore({ dbPath: ":memory:", now: () => 100 });
+  t.after(() => store.close());
+  const notices = [];
+  const modelStarted = Promise.withResolvers();
+  const modelResult = Promise.withResolvers();
+  const request = { provider: "codex", modelId: codexModel, effort: "xhigh" };
+  const preflight = createPreflight({ store,
+    resolveCli: () => ({ workerPath: desktop, version: "0.180.0" }),
+    probeAuth: () => true,
+    probeModel() { modelStarted.resolve(); return modelResult.promise; },
+    notify: event => notices.push(event),
+  });
+  await preflight.blockAuth(request);
+  const checking = preflight.check(request);
+  await modelStarted.promise;
+  await preflight.blockAuth(request);
+  modelResult.resolve(true);
+  assert.equal((await checking).code, "AUTH_REQUIRED");
+  assert.equal(store.getQuota("codex").status, "auth_expired");
+  assert.equal(notices.length, 1);
+  const ready = await preflight.check(request);
+  assert.equal(ready.ok, true);
+  await preflight.blockAuth(request);
+  assert.equal(ready.confirm().code, "AUTH_REQUIRED");
+  assert.equal(notices.length, 2);
 });
 
 test("a successful pipeline preflight passes the exact model, effort, and resolved path to the runner", async t => {
@@ -126,18 +170,23 @@ test("a successful pipeline preflight passes the exact model, effort, and resolv
   const order = [];
   const preflight = createPreflight({
     store,
-    resolveCli: async () => { order.push("resolve"); return { workerPath: desktop, version: "0.180.0" }; },
+    resolveCli: async ({ workerPath }) => {
+      order.push("resolve");
+      assert.equal(workerPath, desktop);
+      return { workerPath, version: "0.180.0" };
+    },
     probeAuth: async () => { order.push("auth"); return true; },
-    probeModel: async ({ modelId }) => { order.push("model"); return modelId === codexModel; },
+    probeModel: async ({ modelId, effort }) => { order.push("model"); return modelId === codexModel && effort === "xhigh"; },
   });
   const pipeline = createPipeline({
     store, getProfile: () => ({}), profileDir: root,
     runsDir: path.join(root, "runs"), worktreesDir: path.join(root, "trees"),
-    detect: () => [{ id: "codex", label: "Codex", installed: true, headless: true, signedIn: true, workerPath: global }],
+    detect: () => [{ id: "codex", label: "Codex", installed: true, headless: true, signedIn: true, workerPath: desktop }],
     preflight,
-    async runner({ model, workerPath }) {
+    async runner({ model, effort, workerPath }) {
       order.push("run");
       assert.equal(model, codexModel);
+      assert.equal(effort, "xhigh");
       assert.equal(workerPath, desktop);
       return { ok: true, structured: { status: "answer", answer: "Ready." } };
     },
@@ -210,6 +259,7 @@ test("Claude probes expiry and resolves the model picker alias without sending a
   const now = () => Date.UTC(2026, 11, 31);
   let expired = true;
   let resolvedModel = "claude-opus-5-5";
+  let supportedEffortLevels;
   const request = { provider: "claude", modelId: "claude-opus-5-6", effort: "xhigh" };
   const preflight = createPreflight({
     store, now,
@@ -229,7 +279,7 @@ test("Claude probes expiry and resolves the model picker alias without sending a
       return { code: 0, stdout: JSON.stringify({
         type: "control_response", response: {
           request_id: message.request_id, subtype: "success",
-          response: { models: [{ value: "opus", resolvedModel, supportedEffortLevels: ["xhigh"] }] },
+          response: { models: [{ value: "opus", resolvedModel, supportedEffortLevels }] },
         },
       }) };
     },
@@ -239,7 +289,19 @@ test("Claude probes expiry and resolves the model picker alias without sending a
   assert.equal((await preflight.check(request)).code, "MODEL_UNSUPPORTED");
   assert.equal(store.getQuota("claude").status, "available");
   resolvedModel = request.modelId;
+  assert.equal((await preflight.check(request)).code, "MODEL_UNSUPPORTED");
+  supportedEffortLevels = ["xhigh"];
   assert.equal((await preflight.check(request)).ok, true);
+});
+
+test("Antigravity verifies model listings with space-aligned columns", async t => {
+  const store = createStore({ dbPath: ":memory:" });
+  t.after(() => store.close());
+  const preflight = createPreflight({ store,
+    resolveCli: () => ({ workerPath: "agy", version: "1.2.3" }),
+    command: () => ({ code: 0, stdout: "gemini-4-neon-high  Gemini Neon (High)", stderr: "" }),
+  });
+  assert.equal((await preflight.check({ provider: "antigravity", modelId: "gemini-4-neon-high" })).ok, true);
 });
 
 test("Codex rejects a revoked session before model lookup and verifies exact model and effort across pages", async t => {

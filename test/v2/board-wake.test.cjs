@@ -26,6 +26,7 @@ function bridgeFixture(t, { waiting = 0, startFailure = false } = {}) {
   const started = [];
   const bridge = createBoardWakeBridge({ queueDir, stateDir, logPath, taskName, watcherConfigPath }, {
     platform: "win32",
+    beforeWake: () => ({ ok: true }),
     isProcessAlive: pid => pid === 123,
     pollMs: 2,
     timeoutMs: 200,
@@ -116,8 +117,8 @@ test("A failed route, changed owner, or full queue publishes no wake", async t =
   assert.equal(fs.readdirSync(queueDir).length, 5);
 });
 
-test("Desktop Board checks the watcher's model before publishing a wake and refuses phone writes", async t => {
-  const { root, bridge, queueDir, stateDir, watcherConfigPath } = bridgeFixture(t);
+test("Desktop Board checks the watcher's model before publishing a wake or resuming queued work", async t => {
+  const { root, bridge, queueDir, stateDir, watcherConfigPath, started, taskName } = bridgeFixture(t);
   const profileDir = path.join(root, "profile");
   saveProfile({
     projectRoots: [],
@@ -182,4 +183,30 @@ test("Desktop Board checks the watcher's model before publishing a wake and refu
   signedIn = true;
   assert.equal((await (await post("P17")).json()).result, "QUEUED");
   assert.equal(fs.readdirSync(queueDir).length, 1);
+
+  const marker = path.join(stateDir, "stop.request");
+  fs.writeFileSync(marker, "");
+  const resume = () => fetch(endpoint + "/wake/resume", { method: "POST" }).then(res => res.json());
+  signedIn = false;
+  assert.equal((await resume()).code, "AUTH_REQUIRED");
+  assert.deepEqual(started, []);
+  assert.equal(fs.existsSync(marker), true);
+  assert.equal(fs.readdirSync(queueDir).length, 1);
+  signedIn = true;
+  assert.equal((await resume()).queue.state, "running");
+  assert.deepEqual(started, [taskName]);
+});
+
+test("Wake publication rejects model settings changed during preflight", async t => {
+  const { bridge, queueDir, stateDir, watcherConfigPath } = bridgeFixture(t);
+  const configure = model => fs.writeFileSync(watcherConfigPath, JSON.stringify({ queueDir, stateDir, policy: {
+    workerModels: { Claude: { model, effort: "xhigh" } },
+  } }));
+  configure("claude-opus-example");
+  const request = { taskId: "P17", agent: "Claude", requestId: randomUUID() };
+  await assert.rejects(bridge.dispatch(request, async () => ({ assignee: "Claude" }), () => {
+    configure("claude-sonnet-example");
+    return { ok: true };
+  }), { code: "WAKE_QUEUE_CHANGED" });
+  assert.deepEqual(fs.readdirSync(queueDir), []);
 });

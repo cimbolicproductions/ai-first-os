@@ -50,11 +50,15 @@ test("full 3-stage critical pipeline: brief -> workhorse plan -> builder clarifi
 
     const store = createStore({ dbPath: path.join(profileDir, "os.db") });
     const calls = [];
+    const preflights = [];
     let buildAttempt = 0;
     let auditAttempt = 0;
     const planners = [];
 
-    const fakeRunner = async ({ provider, prompt, cwd, resultFile, mode, model, effort, timeoutMs }) => {
+    const fakeRunner = async ({ provider, prompt, cwd, resultFile, mode, model, effort, workerPath, timeoutMs }) => {
+      assert.equal(preflights.length, calls.length + 1);
+      assert.deepEqual(preflights.at(-1), { provider, modelId: model, effort, cwd });
+      assert.equal(workerPath, `${provider}-fixture`);
       calls.push({ provider, mode, model, effort });
       let payload;
 
@@ -111,6 +115,10 @@ test("full 3-stage critical pipeline: brief -> workhorse plan -> builder clarifi
       runsDir: path.join(profileDir, "runs"),
       worktreesDir: path.join(profileDir, "worktrees"),
       detect: allSignedIn,
+      preflight: { async check({ provider, modelId, effort, cwd }) {
+        preflights.push({ provider, modelId, effort, cwd });
+        return { ok: true, workerPath: `${provider}-fixture` };
+      } },
       runner: fakeRunner,
       runVerification: async () => ({ ok: true, output: "All checks passed." }),
     });
@@ -134,6 +142,7 @@ test("full 3-stage critical pipeline: brief -> workhorse plan -> builder clarifi
     // Distinct auditor invariant verified!
     assert.notEqual(res.delivery.builder, res.delivery.auditor);
     assert.deepEqual(planners, ["claude", "codex"]);
+    assert.equal(preflights.length, calls.length);
 
     // Terminal bus recorded the full agent-to-agent conversation!
     const bus = store.getBusMessages(task.id).map(m => m.msgType);

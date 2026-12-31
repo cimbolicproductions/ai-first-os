@@ -7,7 +7,8 @@ const { PassThrough } = require("node:stream");
 const { randomUUID } = require("node:crypto");
 const os = require("node:os");
 const path = require("node:path");
-const { detectHarnesses, runHarness } = require("../../lib/v2/harnesses.cjs");
+const { detectHarnesses, getHarness, runHarness } = require("../../lib/v2/harnesses.cjs");
+const { buildSpawnPlan } = require("../../lib/harness-registry.cjs");
 const { classifyProviderFailure } = require("../../lib/v2/quota.cjs");
 
 function fakeProcess({ stdout = "", stderr = "", exitCode = 0 }) {
@@ -49,7 +50,14 @@ test("Codex stages launch the selected desktop executable with the assigned mode
   assert.equal(result.ok, true);
   assert.equal(fixture.file, desktopPath);
   assert.ok(fixture.args.includes("gpt-6.2-sol"));
-  assert.ok(fixture.args.includes('model_reasoning_effort="ultra"'));
+  assert.ok(fixture.args.includes("model_reasoning_effort='ultra'"));
+});
+
+test("the Windows npm Codex shim accepts the verified model and effort on its command line", () => {
+  const args = getHarness("codex").buildArgs({ mode: "write", model: "gpt-6.2-sol", effort: "xhigh", stream: true });
+  const plan = buildSpawnPlan("C:\\Example Tools\\codex.cmd", args, { platform: "win32" });
+  assert.equal(plan.options.windowsVerbatimArguments, true);
+  assert.match(plan.args.at(-1), /--model gpt-6\.2-sol -c "model_reasoning_effort='xhigh'"/);
 });
 
 function readOptions(fixture, provider = "antigravity") {
