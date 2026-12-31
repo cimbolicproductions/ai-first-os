@@ -54,8 +54,16 @@ aios autostart on|off|status # Manage sign-in autostart
 **Board** uses the authenticated Agent Tasks spreadsheet set in the private profile at
 `connectors.sheetsSync.boardId`. Reading it does not require turning on outbound Sheets sync.
 It shows Open, In progress, and Waiting on Dom rows.
-Tasks are grouped by their Sheet project when supplied and otherwise by known project names and aliases.
+Tasks are grouped by known project names and aliases. Older layouts on the Codex MCP path can also supply a Sheet project.
 Optional `connectors.sheetsSync.projectLabels` entries with `name` and `aliases` can give the Board clearer labels.
+
+Board reads prefer the Google Sheets API when local credentials are available. The daemon accepts an existing
+`authorized_user` Application Default Credentials JSON file or a Google service account JSON key file. At startup
+it checks `connectors.sheetsSync.credentialsFile` in the private profile, `GOOGLE_APPLICATION_CREDENTIALS`, then
+the standard gcloud ADC location. An explicit path takes precedence. Keep credential files outside the repo.
+The credential's Google Cloud project needs the Sheets API enabled, and the credential identity needs at least
+Viewer access to the configured spreadsheet. A user OAuth grant needs the `https://www.googleapis.com/auth/spreadsheets.readonly`
+scope. The daemon requests that scope for service accounts. Missing or unavailable direct access uses the existing Codex MCP reader.
 
 On Windows, set `transport.boardWake` in the same profile to the existing bridge's absolute
 `queueDir`, `stateDir`, and `logPath`, and its Task Scheduler `taskName`. Set `watcherConfigPath` to
@@ -67,7 +75,7 @@ The installed Windows bridge routes wakes for Claude and Codex using the current
 assignment. **Start** and **Continue** recheck that assignment before queuing. The picker
 shows when a different owner or a bridge without a Gemini or Juno lane prevents a wake.
 
-On Windows, `models.preferCodexDesktop` selects the registered Codex desktop package for app work and Board reads.
+On Windows, `models.preferCodexDesktop` selects the registered Codex desktop package for app work and fallback Board reads.
 It locates the current installed package after updates. This app setting and the wake watcher model policy apply to
 different execution paths.
 
@@ -80,8 +88,12 @@ without probing models or contacting recipients. `dispatcher.mode: "off"` disabl
 
 To enable live pickup, add the following to the private profile and restart the daemon.
 The legacy bridge and any other automated board consumers must be out of service before
-live pickup. The dispatcher claims jobs in the profile's local SQLite database. It reads
-the shared board through the existing connector and leaves its cells as received.
+live pickup. The dispatcher claims jobs in the profile's local SQLite database and reads one
+paged snapshot per poll. Direct dispatch reads require a Tasks grid with exactly columns A–J
+and these headers: ID, Task, To, Status, Latest note, Order, From, Updated, Created, and Spec file.
+Codex MCP reads the full legacy layout when the grid has a different width so the dispatcher can
+check any extra columns for holds and project exclusions. Put holds and standing instructions
+in the task text, status, or Latest note on the ten-column layout.
 
 ```json
 {
@@ -100,8 +112,9 @@ local CLI must pass the existing version, sign-in, and model preflight before th
 reserves a slot. Local workers return read-only results. The dispatcher shares one limit
 of 6 automatic starts per America/Chicago calendar day across all lanes. It skips held
 rows, standing instructions, references, and excluded project rows. Pending jobs have no
-expiry and need a fresh eligible board row before they can start. Local worker preflight
-also checks that the selected CLI supports the isolation options used for dispatcher runs.
+expiry and need a fresh eligible board row before they can start. The dispatcher discovers local candidates
+in one poll and runs their preflight before loading the next poll's snapshot, so it can check for board changes
+made during preflight. Preflight also checks that the selected CLI supports the dispatcher's isolation options.
 
 Juno uses the authenticated Muse connector. The Muse OpenAPI exposes
 `getJunoDispatchQueue`, `acceptJunoDispatch`, and `finishJunoDispatch` when the Juno route

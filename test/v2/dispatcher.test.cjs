@@ -13,12 +13,18 @@ const { createDispatchQueue, chicagoDay } = require("../../lib/v2/dispatcher-sto
 const { runLocalDispatch } = require("../../lib/v2/dispatcher-worker.cjs");
 const { createDaemon } = require("../../lib/v2/daemon.cjs");
 const { saveProfile } = require("../../lib/v2/profile.cjs");
+const { readDispatchBoard } = require("../../lib/v2/board-status.cjs");
 
 const row = (id, overrides = {}) => ({
   id: `P${id}`, title: `Review item ${id}`, assignee: "Gemini", status: "Open", order: id, ...overrides,
 });
 
-function fixture(t, tasks, { mode = "live", preflight, launch, isAlive = () => false } = {}) {
+async function discoverAndDispatch(dispatcher) {
+  await dispatcher.tick();
+  await dispatcher.tick();
+}
+
+function fixture(t, tasks, { mode = "live", preflight, launch, isAlive = () => false, readBoard } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aios-dispatch-test-"));
   const dbPath = path.join(dir, "os.db");
   let at = Date.parse("2026-11-01T05:05:00Z");
@@ -34,7 +40,7 @@ function fixture(t, tasks, { mode = "live", preflight, launch, isAlive = () => f
     const queue = createDispatchQueue(store.db, now);
     const dispatcher = createDispatcher({
       store, getProfile: () => profile, boardId: "fixture-board",
-      readBoard: async () => ({ tasks, limited: false }), now,
+      readBoard: readBoard || (async () => ({ tasks, limited: false })), now,
       preflight: { check: async details => {
         checks.push(details);
         return preflight ? preflight(details) : { ok: true, workerPath: "fake-worker" };
@@ -90,11 +96,80 @@ test("shadow records eligible rows and skips held, standing, recurring, referenc
   assert.deepEqual(f.reopen().dispatcher.status().lastPoll, state.lastPoll);
 });
 
+test("shadow uses a full paged fallback when a canonical Tasks header has additional dispatch columns", async t => {
+  const boardId = "fixture-board";
+  const metadata = { sheets: [{ properties: { title: "Tasks", gridProperties: { rowCount: 501, columnCount: 12 } } }] };
+  const first = [
+    ["ID", "Task", "To", "Status", "Latest note", "Order", "From", "Updated", "Created", "Spec file", "Dispatch", "Project"],
+    ["P1", "Review the release", "Gemini", "Open", "", "1", "", "", "", "", "manual"],
+    ["P2", "Review a draft", "Gemini", "Open", "", "2", "", "", "", "", "", ["Rent", "Washers"].join("")],
+  ];
+  const last = [["P3", "Review docs", "Gemini", "Open"]];
+  let directMetadataReads = 0;
+  const directSheets = { forBoard: () => ({
+    async getMetadata() { directMetadataReads++; return metadata; },
+    async readRange(_tab, range) { return (range.startsWith("A501:") ? last : first).map(row => row.slice(0, 10)); },
+  }) };
+  const ranges = [];
+  const callGoogleDrive = async (tool, args) => {
+    if (tool === "get_spreadsheet_metadata") return metadata;
+    assert.equal(tool, "get_spreadsheet_range");
+    ranges.push(args.range);
+    return { values: args.range === "A1:L500" ? first : last };
+  };
+  const f = fixture(t, [], { mode: "shadow", readBoard: () => readDispatchBoard({ boardId, directSheets, callGoogleDrive }) });
+  const { dispatcher } = f.up;
+  await Promise.all([dispatcher.tick(), dispatcher.tick()]);
+  assert.deepEqual(dispatcher.status().lastPoll.decisions.map(item => item.reason), ["held", "excluded_project", "would_dispatch"]);
+  assert.equal(directMetadataReads, 1);
+  assert.deepEqual(ranges, ["A1:L500", "A501:L501"]);
+  assert.deepEqual([f.checks.length, f.launches.length, dispatcher.status().jobs.length], [0, 0, 0]);
+});
+
+test("coalesced ticks read one Tasks snapshot for discovery and each live dispatch cycle", async t => {
+  const board = [
+    ["ID", "Task", "To", "Status", "Latest note", "Order", "From", "Updated", "Created", "Spec file"],
+    ["P1", "Check release", "Gemini", "Open", "", "1"],
+    ["P2", "Review docs", "Gemini", "Open", "", "2"],
+    ["P3", "Review intake", "Gemini", "Open", "", "3"],
+  ];
+  let snapshots = 0;
+  let pages = 0;
+  const directSheets = { forBoard(boardId) {
+    assert.equal(boardId, "fixture-board");
+    return {
+      async getMetadata() {
+        snapshots++;
+        return { sheets: [{ properties: { title: "Tasks", gridProperties: { rowCount: 4, columnCount: 10 } } }] };
+      },
+      async readRange(tab, range) {
+        assert.equal(tab, "Tasks");
+        assert.equal(range, "A1:J4");
+        pages++;
+        return board;
+      },
+    };
+  } };
+  const f = fixture(t, [], {
+    readBoard: () => readDispatchBoard({ boardId: "fixture-board", directSheets, callGoogleDrive: () => assert.fail("Unexpected MCP call") }),
+    preflight({ taskId }) {
+      if (taskId === "P2") board[2][4] = "Hold pending approval";
+      return { ok: true, workerPath: "fake-worker" };
+    },
+  });
+  const { dispatcher } = f.up;
+  await Promise.all([dispatcher.tick(), dispatcher.tick()]);
+  assert.deepEqual([snapshots, pages, f.launches.length], [1, 1, 0]);
+  await Promise.all([dispatcher.tick(), dispatcher.tick()]);
+  assert.deepEqual([snapshots, pages, f.launches.length], [2, 2, 2]);
+  assert.deepEqual(dispatcher.status().lastPoll.decisions.map(item => item.reason), ["worker_handoff", "held", "worker_handoff"]);
+});
+
 test("preflight must pass before one of six Chicago-day starts is consumed", async t => {
   const f = fixture(t, Array.from({ length: 9 }, (_, i) => row(i + 1)), {
     preflight: ({ taskId }) => taskId === "P1" ? { ok: false, code: "AUTH_REQUIRED" } : { ok: true, workerPath: "fake" },
   });
-  await f.up.dispatcher.tick();
+  await discoverAndDispatch(f.up.dispatcher);
   assert.equal(f.up.dispatcher.status().starts, 6);
   assert.equal(f.launches.length, 6);
   assert.equal(f.up.dispatcher.status().jobs.find(job => job.task_id === "P1").reason, "AUTH_REQUIRED");
@@ -111,7 +186,7 @@ test("preflight must pass before one of six Chicago-day starts is consumed", asy
 
 test("Gemini uses Antigravity and Juno records an idempotent acceptance and result", async t => {
   const f = fixture(t, [row(20), row(21, { assignee: "Juno" })]);
-  await f.up.dispatcher.tick();
+  await discoverAndDispatch(f.up.dispatcher);
   const gemini = f.up.dispatcher.status().jobs.find(job => job.task_id === "P20");
   assert.equal(f.checks[0].provider, "antigravity");
   assert.equal(gemini.state, "finished");
@@ -142,6 +217,7 @@ test("unavailable recipients stay queued across restarts and multi-day sleep, wi
   f.jump(72 * 60 * 60 * 1000);
   const { dispatcher } = f.reopen();
   assert.equal(dispatcher.status().jobs.filter(job => job.state === "queued").length, 3);
+  await dispatcher.tick();
   available = true;
   tasks[2].notes = "Do not start";
   await dispatcher.tick();
@@ -162,13 +238,13 @@ test("crash recovery retries both unstarted states and preserves live and finish
       if (job.task_id === "P42") queue.finish(runId, { ok: true, text: "Persisted" });
     },
   });
-  await f.up.dispatcher.tick();
+  await discoverAndDispatch(f.up.dispatcher);
   assert.equal(f.launches.length, 5);
   const originalRun = f.up.dispatcher.status().jobs.find(job => job.task_id === "P40").run_id;
   const unstartedRun = f.up.dispatcher.status().jobs.find(job => job.task_id === "P44").run_id;
   f.jump(10 * 60 * 1000);
   const { dispatcher, queue } = f.reopen();
-  await dispatcher.tick();
+  await discoverAndDispatch(dispatcher);
   assert.equal(f.launches.length, 7);
   const byId = Object.fromEntries(dispatcher.status().jobs.map(job => [job.task_id, job]));
   assert.notEqual(byId.P40.run_id, originalRun);
@@ -199,7 +275,7 @@ test("a recovered launch cannot deliver its prompt without owning the start rece
       assert.equal(delivered, false);
     },
   });
-  await f.up.dispatcher.tick();
+  await discoverAndDispatch(f.up.dispatcher);
   assert.equal(f.up.dispatcher.status().lastPoll.decisions[0].reason, "worker_handoff");
   assert.equal(f.up.dispatcher.status().jobs[0].state, "queued");
   assert.equal(f.up.dispatcher.status().starts, 0);
@@ -221,7 +297,7 @@ test("a pause between worker creation and spawn leaves the assignment queued wit
       assert.equal(delivered, false);
     },
   });
-  await f.up.dispatcher.tick();
+  await discoverAndDispatch(f.up.dispatcher);
   const state = f.up.dispatcher.status();
   assert.equal(state.jobs[0].state, "queued");
   assert.equal(state.jobs[0].reason, "worker_blocked");
@@ -236,7 +312,7 @@ test("a restriction added during local preflight prevents the automatic start", 
       return { ok: true, workerPath: "fake" };
     },
   });
-  await f.up.dispatcher.tick();
+  await discoverAndDispatch(f.up.dispatcher);
   assert.equal(f.up.dispatcher.status().starts, 0);
   assert.equal(f.up.dispatcher.status().jobs[0].reason, "held");
   assert.deepEqual(f.launches, []);
@@ -249,7 +325,7 @@ test("changing the configured worker during preflight invalidates the old author
       return { ok: true, workerPath: "fake" };
     },
   });
-  await f.up.dispatcher.tick();
+  await discoverAndDispatch(f.up.dispatcher);
   assert.equal(f.up.dispatcher.status().starts, 0);
   assert.deepEqual(f.launches, []);
 });
@@ -299,6 +375,7 @@ test("daemon polls without a wake and only the Muse connector can accept and fin
         title: "Tasks", gridProperties: { rowCount: board.length, columnCount: board[0].length },
       } }] };
       assert.equal(tool, "get_spreadsheet_range");
+      if (args.range === "A1:J8") return { values: board.map(row => row.slice(0, 10)) };
       assert.equal(args.range, "A1:K8");
       reads++;
       return { values: board };
@@ -337,7 +414,7 @@ test("Juno and local workers share the same cap, and racing Juno accepts produce
     ...Array.from({ length: 5 }, (_, i) => row(i + 50)),
     row(55, { assignee: "Juno" }), row(56, { assignee: "Juno" }),
   ]);
-  await f.up.dispatcher.tick();
+  await discoverAndDispatch(f.up.dispatcher);
   const attempts = await Promise.allSettled([
     f.up.dispatcher.acceptJuno("P55", randomUUID()),
     f.up.dispatcher.acceptJuno("P56", randomUUID()),
@@ -356,7 +433,7 @@ test("a local launch crossing Chicago midnight still occupies a slot on the new 
   try {
     const workerQueue = createDispatchQueue(workerStore.db, f.now);
     f.jump((24 * 60 + 54) * 60 * 1000);
-    await dispatcher.tick();
+    await discoverAndDispatch(dispatcher);
     const [runId] = f.launches;
     const original = workerQueue.beginLocal(runId, 123);
     assert.equal(original.start_day, chicagoDay(f.now()));
