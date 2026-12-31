@@ -252,7 +252,8 @@ test("crash recovery retries both unstarted states and preserves live and finish
   assert.equal(byId.P41.state, "interrupted");
   assert.notEqual(byId.P41.started_at, null);
   assert.equal(byId.P41.finished_at, f.now());
-  assert.deepEqual(JSON.parse(byId.P41.result_json), { ok: false, failure: "worker_interrupted" });
+  assert.equal(JSON.parse(byId.P41.result_json).failure, "worker_interrupted");
+  assert.match(byId.P41.reason, /exited without a completion receipt/);
   assert.equal(byId.P42.state, "finished");
   assert.equal(byId.P42.result_json, '{"ok":true,"text":"Persisted"}');
   assert.equal(byId.P43.state, "running");
@@ -262,11 +263,146 @@ test("crash recovery retries both unstarted states and preserves live and finish
   assert.equal(dispatcher.status().starts, 3);
 });
 
+test("leases renew durably and reclaim only expired claims with a confirmed stopped worker", t => {
+  const f = fixture(t, []);
+  let { queue } = f.up;
+  const task = row(80);
+  queue.enqueue("fixture-board", task.id, "antigravity");
+  queue.authorize("fixture-board", task.id, "antigravity", "lease", { task });
+  queue.beginLocal("lease", 123);
+  const first = queue.getClaim("lease");
+  assert.equal(first.owner, "antigravity");
+  assert.ok(first.machine);
+  assert.equal(first.run_id, "lease");
+  assert.equal(first.heartbeat_at, f.now());
+  f.jump(30_000);
+  assert.equal(queue.heartbeat("lease"), true);
+  ({ queue } = f.reopen());
+  const renewed = queue.getClaim("lease");
+  assert.ok(renewed.lease_expires_at > first.lease_expires_at);
+  queue.recover(() => false);
+  assert.equal(queue.findRun("lease").state, "launching");
+  f.jump(renewed.lease_expires_at - f.now());
+  queue.recover(() => true);
+  queue.recover(() => undefined);
+  assert.equal(queue.findRun("lease").state, "launching");
+  queue.recover(() => false);
+  assert.equal(queue.findRun("lease"), undefined);
+  assert.equal(queue.heartbeat("lease"), false);
+  assert.equal(queue.get("fixture-board", task.id).state, "queued");
+});
+
+test("an expired claim with a live harness cannot be reclaimed after its supervisor exits", t => {
+  const f = fixture(t, []);
+  const { queue } = f.up;
+  const task = row(81);
+  queue.enqueue("fixture-board", task.id, "antigravity");
+  queue.authorize("fixture-board", task.id, "antigravity", "orphan", { task });
+  queue.beginLocal("orphan", 123);
+  queue.recordStart("orphan", 456);
+  const { machine, lease_expires_at } = queue.getClaim("orphan");
+  f.jump(lease_expires_at - f.now());
+  queue.recover(() => false, { machine: "other-machine" });
+  queue.recover(pid => pid === 456, { machine });
+  assert.equal(queue.findRun("orphan").state, "running");
+  queue.recover(() => false, { machine });
+  assert.equal(queue.findRun("orphan").state, "retry_pending");
+});
+
+test("classified failures resume a saved checkpoint across restart and count each start", async t => {
+  const prompts = [];
+  const f = fixture(t, [row(84)], {
+    launch: ({ queue, runId }) => runLocalDispatch({
+      queue, runId, runner: async ({ onSpawn, prompt }) => {
+        onSpawn(456);
+        prompts.push(prompt);
+        return {
+          ok: false, exitCode: 1, stdout: "Completed the document inventory.",
+          failure: { kind: "transient", reason: "Upstream returned HTTP 503." },
+        };
+      },
+    }),
+  });
+  await discoverAndDispatch(f.up.dispatcher);
+  const first = f.up.dispatcher.status().jobs[0];
+  assert.equal(first.state, "retry_pending");
+  assert.equal(f.up.queue.getClaim(first.run_id).stopped_at, f.now());
+  const { dispatcher } = f.reopen();
+  await discoverAndDispatch(dispatcher);
+  await dispatcher.tick();
+  await dispatcher.tick();
+  assert.equal(prompts.length, 3);
+  assert.match(prompts[1], /Resume.*checkpoint/i);
+  assert.match(prompts[1], /Upstream returned HTTP 503\./);
+  assert.match(prompts[1], /Completed the document inventory\./);
+  assert.equal(dispatcher.status().starts, 3);
+  const failed = dispatcher.status().jobs[0];
+  assert.equal(failed.state, "failed");
+  assert.equal(failed.reason, "Upstream returned HTTP 503.");
+  assert.equal(dispatcher.status().lastPoll.decisions[0].failureReason, failed.reason);
+});
+
+test("a crashed claim with a recorded external action is held after both processes exit", async t => {
+  const f = fixture(t, [row(87)], {
+    launch({ queue, runId }) {
+      queue.beginLocal(runId, 123);
+      queue.recordStart(runId, 456);
+      queue.recordExternalAction(runId);
+    },
+  });
+  await discoverAndDispatch(f.up.dispatcher);
+  f.jump(3 * 60_000);
+  const { dispatcher } = f.reopen();
+  await discoverAndDispatch(dispatcher);
+  assert.equal(f.launches.length, 1);
+  const [job] = dispatcher.status().jobs;
+  assert.equal(job.state, "failed");
+  assert.match(job.reason, /External action outcome is unconfirmed.*worker and its harness exited/);
+});
+
+test("a lost release outcome is held and preserves the exact worker failure", async t => {
+  const f = fixture(t, [row(85, { title: "Deploy the approved release" })], {
+    launch: ({ queue, runId }) => runLocalDispatch({
+      queue, runId, runner: async ({ onSpawn }) => {
+        onSpawn(456);
+        throw Object.assign(new Error("No confirmation arrived from the release service."), { code: "ETIMEDOUT" });
+      },
+    }),
+  });
+  const { dispatcher } = f.up;
+  await discoverAndDispatch(dispatcher);
+  await dispatcher.tick();
+  assert.equal(f.launches.length, 1);
+  const job = dispatcher.status().jobs[0];
+  assert.equal(job.state, "failed");
+  assert.equal(JSON.parse(job.result_json).failure, "external_action_unconfirmed");
+  assert.match(job.reason, /External action outcome is unconfirmed.*No confirmation arrived from the release service\./);
+  assert.equal(dispatcher.status().lastPoll.decisions[0].failureReason, job.reason);
+});
+
+test("run-time auth failures open the circuit and are never retried", async t => {
+  const f = fixture(t, [row(86)], {
+    launch: ({ queue, runId }) => runLocalDispatch({
+      queue, runId, preflight: require("../../lib/v2/preflight.cjs").createPreflight({ store: f.up.store }),
+      runner: async ({ onSpawn }) => {
+        onSpawn(456);
+        return { ok: false, exitCode: 1, failure: { kind: "auth_expired", reason: "OAuth session revoked." } };
+      },
+    }),
+  });
+  await discoverAndDispatch(f.up.dispatcher);
+  await f.up.dispatcher.tick();
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.up.store.getQuota("antigravity").status, "auth_expired");
+  assert.equal(f.up.dispatcher.status().jobs[0].reason, "OAuth session revoked.");
+});
+
 test("a recovered launch cannot deliver its prompt without owning the start receipt", async t => {
   const f = fixture(t, [row(39)], {
     async launch({ queue, runId }) {
       let delivered = false;
       await runLocalDispatch({ queue, runId, pid: 123, runner: async ({ onSpawn }) => {
+        f.jump(3 * 60_000);
         queue.recover(() => false);
         onSpawn();
         delivered = true;
