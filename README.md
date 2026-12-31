@@ -98,14 +98,18 @@ in the task text, status, or Latest note on the ten-column layout.
 
 For a dispatchable handoff, put one supported agent in `To`. Supply a `Project` that
 identifies one configured project by name, alias, repo, or exact path. The mapped path must
-be an existing directory. Provide a `Spec file` reference or `Spec` text, plus
-`Acceptance criteria` and `Result recipient`. Use dedicated columns if present, or
+be an existing directory. Provide a `Spec file` path or `Spec` text, plus
+`Acceptance criteria` and `Result recipient`. A supplied spec file must resolve to an
+existing regular file inside the mapped project, using a project-relative or absolute
+local path. For a spec hosted elsewhere, put the requirements in `Spec` text.
+Use dedicated columns if present, or
 put those labels on separate lines in Latest note followed by a colon and the value.
 `Spec` and `Acceptance criteria` can continue on the following lines.
 
 An invalid handoff appears as `bad_handoff` with `validationErrors` in the latest poll.
-The validation mark is local in both modes. Trial, reference, and standing rows appear
-in the backlog. Mark a trial with `Trial` in the Type column or prefix the task with
+Live mode also appends a validation note to `Latest note` after checking the row again.
+`lastPoll.validationWriteErrors` lists marks the dispatcher could not record on the board.
+Trial, reference, and standing rows appear in the backlog. Mark a trial with `Trial` in the Type column or prefix the task with
 `Trial:` on the ten-column layout.
 
 ```json

@@ -100,6 +100,23 @@ test("dispatcher reads multiline handoff fields from notes and supports dedicate
   ]);
 });
 
+test("a blank handoff heading cannot consume text from a different notes cell", async () => {
+  const headers = [...header, "Notes"];
+  const row = ["P9", "Review report", "Gemini", "Open", "Acceptance criteria:", 2, "", "", "", "", "Owner's general notes."];
+  const callGoogleDrive = async tool => tool === "get_spreadsheet_metadata"
+    ? { sheets: [tab("Tasks", 2, headers.length)] } : { values: [headers, row] };
+  const { tasks: [task] } = await readDispatchBoard({ boardId, callGoogleDrive });
+  assert.equal(task.acceptanceCriteria, undefined);
+  assert.match(task.notes, /Owner's general notes/);
+});
+
+test("the dispatcher rejects a grid with competing To columns", async () => {
+  const headers = [...header, "To"];
+  const callGoogleDrive = async tool => tool === "get_spreadsheet_metadata"
+    ? { sheets: [tab("Tasks", 1, headers.length)] } : { values: [headers] };
+  await assert.rejects(readDispatchBoard({ boardId, callGoogleDrive }), { code: "BOARD_HEADERS_MISSING" });
+});
+
 test("a direct task lookup searches the archive past row 2000 within columns A-J", async () => {
   const f = fakeGoogle(url => {
     if (!url.pathname.includes("/values/")) return Response.json({ sheets: [tab("Tasks", 2), tab("Done", 2001, 26)] });
