@@ -11,6 +11,113 @@ const path = require("node:path");
 const { detectHarnesses, getHarness, runHarness } = require("../../lib/v2/harnesses.cjs");
 const { buildSpawnPlan } = require("../../lib/harness-registry.cjs");
 const { classifyProviderFailure } = require("../../lib/v2/quota.cjs");
+const { externalActionReported } = require("../../lib/v2/run-reliability.cjs");
+
+function openProcess() {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.kill = () => { child.killed = true; };
+  return child;
+}
+
+test("the startup watchdog classifies silence and waits for the process to close", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const child = openProcess();
+  const run = runHarness({ ...readOptions({ spawn: () => child }, "codex"), startupTimeoutMs: 120_000 });
+  const rejected = assert.rejects(run, { code: "AGENT_NO_OUTPUT", message: "Agent produced no startup output within 120 seconds." });
+  t.mock.timers.tick(119_999);
+  assert.equal(child.killed, undefined);
+  t.mock.timers.tick(1);
+  assert.equal(child.killed, true);
+  child.emit("close", null);
+  await rejected;
+});
+
+test("a watchdog stop that never closes is reported as unconfirmed within the grace period", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const child = openProcess();
+  const run = runHarness({ ...readOptions({ spawn: () => child }, "codex"), startupTimeoutMs: 120_000 });
+  const rejected = assert.rejects(run, {
+    code: "AGENT_STOP_UNCONFIRMED",
+    message: "Agent produced no startup output within 120 seconds. The worker process tree could not be confirmed stopped.",
+  });
+  t.mock.timers.tick(120_000);
+  assert.equal(child.killed, true);
+  t.mock.timers.tick(5000);
+  await rejected;
+});
+
+test("output extends xhigh planning past the initial deadline, with a hard ceiling", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const child = openProcess();
+  const run = runHarness({
+    ...readOptions({ spawn: () => child }, "codex"), effort: "xhigh",
+    timeoutMs: 600_000, maxTimeoutMs: 1_200_000, startupTimeoutMs: 120_000,
+  });
+  const rejected = assert.rejects(run, { code: "AGENT_TIMEOUT" });
+  t.mock.timers.tick(119_000);
+  child.stdout.write("initial");
+  for (let i = 0; i < 3; i++) {
+    t.mock.timers.tick(300_000);
+    assert.equal(child.killed, undefined);
+    child.stderr.write("working");
+  }
+  t.mock.timers.tick(181_000);
+  assert.equal(child.killed, true);
+  child.emit("close", null);
+  await rejected;
+});
+
+test("a stream that attempted an external command retains the signal after a failure", async () => {
+  const event = { type: "item.started", item: { type: "command_execution", command: "npm publish" } };
+  const fixture = fakeProcess({ stdout: JSON.stringify(event), stderr: "HTTP 503 from provider", exitCode: 1 });
+  let signals = 0;
+  const result = await runHarness({ ...readOptions(fixture, "codex"), onExternalAction: () => { signals++; } });
+  assert.equal(signals, 1);
+  assert.equal(result.failure.kind, "transient");
+  assert.equal(result.externalAction, true);
+  const message = "Provider connection timed out in the response stream.";
+  const timeout = classifyProviderFailure("codex", message);
+  assert.deepEqual([timeout.kind, timeout.reason], ["timeout", message]);
+});
+
+test("a valid result cannot erase an observed external action from either event stream", async () => {
+  const result = 'AIOS-RESULT: {"status":"answer","answer":"Completed","externalAction":false}';
+  const codex = [
+    { type: "item.started", item: { type: "command_execution", command: "gh api example --method=POST" } },
+    { type: "item.completed", item: { type: "agent_message", text: result } },
+  ];
+  const antigravity = [
+    { event: "step_update", step_update: { state: "ACTIVE", step_type: "tool", tool_name: "execute_url" } },
+    { event: "result", result: { status: "SUCCESS", response: result } },
+  ];
+  for (const [provider, events] of Object.entries({ codex, antigravity })) {
+    const fixture = fakeProcess({ stdout: events.map(event => JSON.stringify(event)).join("\n") });
+    let signals = 0;
+    const outcome = await runHarness({ ...readOptions(fixture, provider), onExternalAction: () => { signals++; } });
+    assert.equal(outcome.ok, true);
+    assert.equal(outcome.structured.status, "answer");
+    assert.equal(outcome.externalAction, true);
+    assert.equal(signals, 1);
+  }
+});
+
+test("an opaque shell command blocks rerunning a failed network-capable worker", async () => {
+  const command = JSON.stringify({ type: "assistant", message: { content: [
+    { type: "tool_use", name: "Bash", input: { command: "node scripts/run-check.cjs" } },
+  ] } });
+  const failed = fakeProcess({ stdout: command, stderr: "HTTP 503 from provider", exitCode: 1 });
+  const failure = await runHarness(readOptions(failed, "claude"));
+  assert.equal(failure.failure.kind, "transient");
+  assert.equal(externalActionReported(failure), true);
+
+  const passed = fakeProcess({ stdout: `${command}\nAIOS-RESULT: {"status":"answer","answer":"Verified"}` });
+  const success = await runHarness(readOptions(passed, "claude"));
+  assert.equal(success.ok, true);
+  assert.equal(externalActionReported(success), false);
+});
 
 function fakeProcess({ stdout = "", stderr = "", exitCode = 0 }) {
   const fixture = { args: [], input: "" };

@@ -13,7 +13,7 @@ const { createDispatchQueue, chicagoDay } = require("../../lib/v2/dispatcher-sto
 const { runLocalDispatch } = require("../../lib/v2/dispatcher-worker.cjs");
 const { createDaemon } = require("../../lib/v2/daemon.cjs");
 const { saveProfile } = require("../../lib/v2/profile.cjs");
-const { readDispatchBoard } = require("../../lib/v2/board-status.cjs");
+const { readDispatchBoard, writeDispatchFailure } = require("../../lib/v2/board-status.cjs");
 
 const row = (id, overrides = {}) => ({
   id: `P${id}`, title: `Review item ${id}`, assignee: "Gemini", status: "Open", order: id, ...overrides,
@@ -24,7 +24,7 @@ async function discoverAndDispatch(dispatcher) {
   await dispatcher.tick();
 }
 
-function fixture(t, tasks, { mode = "live", preflight, launch, isAlive = () => false, readBoard } = {}) {
+function fixture(t, tasks, { mode = "live", preflight, launch, isAlive = () => false, readBoard, writeBoardFailure } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aios-dispatch-test-"));
   const dbPath = path.join(dir, "os.db");
   let at = Date.parse("2026-11-01T05:05:00Z");
@@ -40,7 +40,7 @@ function fixture(t, tasks, { mode = "live", preflight, launch, isAlive = () => f
     const queue = createDispatchQueue(store.db, now);
     const dispatcher = createDispatcher({
       store, getProfile: () => profile, boardId: "fixture-board",
-      readBoard: readBoard || (async () => ({ tasks, limited: false })), now,
+      readBoard: readBoard || (async () => ({ tasks, limited: false })), writeBoardFailure, now,
       preflight: { check: async details => {
         checks.push(details);
         return preflight ? preflight(details) : { ok: true, workerPath: "fake-worker" };
@@ -64,6 +64,42 @@ function fixture(t, tasks, { mode = "live", preflight, launch, isAlive = () => f
     fs.rmSync(dir, { recursive: true, force: true });
   });
   return { get up() { return up; }, profile, dbPath, checks, launches, reopen, jump: ms => { at += ms; }, now };
+}
+
+function fakeFailureBoard({ beforeRowRead, onWrite } = {}) {
+  const rows = [
+    ["ID", "Latest note", "Task", "To", "Status", "Order", "Project", "Notes"],
+    ["P84", "Owner's original note.", "Review item 84", "Gemini", "Open", "84", "", "Review context."],
+  ];
+  const writes = [];
+  const boardId = "fixture-board";
+  async function callGoogleDrive(tool, args) {
+    assert.equal(args.spreadsheet_id, boardId);
+    if (tool === "get_spreadsheet_metadata") return { sheets: [{ properties: {
+      title: "Tasks", sheetId: 14, gridProperties: { rowCount: rows.length, columnCount: 8 },
+    } }] };
+    if (tool === "get_spreadsheet_range") {
+      const [, start, end] = /^A(\d+):H(\d+)$/.exec(args.range);
+      assert.equal(args.sheet_name, "Tasks");
+      if (start !== "1") beforeRowRead?.(rows);
+      return { values: rows.slice(Number(start) - 1, Number(end)).map(row => [...row]) };
+    }
+    assert.equal(tool, "batch_update_spreadsheet");
+    assert.equal(args.requests.length, 1);
+    const { updateCells } = args.requests[0];
+    assert.deepEqual(updateCells.range, { sheetId: 14, startRowIndex: 1, endRowIndex: 2, startColumnIndex: 1, endColumnIndex: 2 });
+    assert.equal(updateCells.fields, "userEnteredValue");
+    const { stringValue } = updateCells.rows[0].values[0].userEnteredValue;
+    writes.push(stringValue);
+    const apply = () => { rows[1][1] = stringValue; };
+    if (onWrite) await onWrite(apply);
+    else apply();
+    return {};
+  }
+  return { rows, writes,
+    readBoard: options => readDispatchBoard({ boardId, callGoogleDrive, ...options }),
+    writeBoardFailure: options => writeDispatchFailure({ boardId, callGoogleDrive, ...options }),
+  };
 }
 
 test("shadow records eligible rows and skips held, standing, recurring, reference, protected and duplicate rows", async t => {
@@ -252,7 +288,8 @@ test("crash recovery retries both unstarted states and preserves live and finish
   assert.equal(byId.P41.state, "interrupted");
   assert.notEqual(byId.P41.started_at, null);
   assert.equal(byId.P41.finished_at, f.now());
-  assert.deepEqual(JSON.parse(byId.P41.result_json), { ok: false, failure: "worker_interrupted" });
+  assert.equal(JSON.parse(byId.P41.result_json).failure, "worker_interrupted");
+  assert.match(byId.P41.reason, /exited without a completion receipt/);
   assert.equal(byId.P42.state, "finished");
   assert.equal(byId.P42.result_json, '{"ok":true,"text":"Persisted"}');
   assert.equal(byId.P43.state, "running");
@@ -262,11 +299,211 @@ test("crash recovery retries both unstarted states and preserves live and finish
   assert.equal(dispatcher.status().starts, 3);
 });
 
+test("leases renew durably and reclaim only expired claims with a confirmed stopped worker", t => {
+  const f = fixture(t, []);
+  let { queue } = f.up;
+  const task = row(80);
+  queue.enqueue("fixture-board", task.id, "antigravity");
+  queue.authorize("fixture-board", task.id, "antigravity", "lease", { task });
+  queue.beginLocal("lease", 123);
+  const first = queue.getClaim("lease");
+  assert.equal(first.owner, "antigravity");
+  assert.ok(first.machine);
+  assert.equal(first.run_id, "lease");
+  assert.equal(first.heartbeat_at, f.now());
+  f.jump(30_000);
+  assert.equal(queue.heartbeat("lease"), true);
+  ({ queue } = f.reopen());
+  const renewed = queue.getClaim("lease");
+  assert.ok(renewed.lease_expires_at > first.lease_expires_at);
+  queue.recover(() => false);
+  assert.equal(queue.findRun("lease").state, "launching");
+  f.jump(renewed.lease_expires_at - f.now());
+  queue.recover(() => true);
+  queue.recover(() => undefined);
+  assert.equal(queue.findRun("lease").state, "launching");
+  assert.equal(queue.authorize("fixture-board", task.id, "antigravity", "too-early", { task }), null);
+  queue.recover(() => false);
+  assert.equal(queue.findRun("lease").state, "retry_pending");
+  assert.equal(queue.getClaim("lease").stopped_at, f.now());
+  assert.equal(queue.heartbeat("lease"), false);
+  assert.ok(queue.authorize("fixture-board", task.id, "antigravity", "reclaimed", { task }));
+});
+
+test("an expired claim with a live harness cannot be reclaimed after its supervisor exits", t => {
+  const f = fixture(t, []);
+  const { queue } = f.up;
+  const task = row(81);
+  queue.enqueue("fixture-board", task.id, "antigravity");
+  queue.authorize("fixture-board", task.id, "antigravity", "orphan", { task });
+  queue.beginLocal("orphan", 123);
+  queue.recordStart("orphan", 456);
+  const { machine, lease_expires_at } = queue.getClaim("orphan");
+  f.jump(lease_expires_at - f.now());
+  queue.recover(() => false, { machine: "other-machine" });
+  queue.recover(pid => pid === 456, { machine });
+  assert.equal(queue.findRun("orphan").state, "running");
+  queue.recover(() => false, { machine });
+  assert.equal(queue.findRun("orphan").state, "retry_pending");
+});
+
+test("registered worker exits before handoff exhaust the same retry budget", async t => {
+  const f = fixture(t, [row(82)], { launch: () => 123 });
+  const { dispatcher } = f.up;
+  await discoverAndDispatch(dispatcher);
+  for (let i = 0; i < 3; i++) {
+    f.jump(120_000);
+    await dispatcher.tick();
+  }
+  assert.equal(f.launches.length, 3);
+  assert.equal(dispatcher.status().jobs[0].state, "failed");
+  assert.equal(dispatcher.status().jobs[0].reason, "The worker exited before accepting the task prompt.");
+  assert.equal(dispatcher.status().starts, 0);
+});
+
+test("classified failures resume a saved checkpoint across restart and count each start", async t => {
+  const prompts = [];
+  const board = fakeFailureBoard();
+  const failureReason = "HTTP 503 from upstream.\nThe standing service returned an error.";
+  const f = fixture(t, [], {
+    ...board,
+    launch: ({ queue, runId }) => runLocalDispatch({
+      queue, runId, runner: async ({ onSpawn, prompt }) => {
+        onSpawn(456);
+        prompts.push(prompt);
+        return {
+          ok: false, exitCode: 1, stdout: "Completed the document inventory.",
+          failure: { kind: "transient", reason: failureReason },
+        };
+      },
+    }),
+  });
+  await discoverAndDispatch(f.up.dispatcher);
+  const first = f.up.dispatcher.status().jobs[0];
+  assert.equal(first.state, "retry_pending");
+  assert.equal(f.up.queue.getClaim(first.run_id).stopped_at, f.now());
+  const { dispatcher } = f.reopen();
+  await discoverAndDispatch(dispatcher);
+  await dispatcher.tick();
+  await dispatcher.tick();
+  assert.equal(prompts.length, 3);
+  assert.match(prompts[1], /Resume.*checkpoint/i);
+  assert.ok(prompts[1].includes(failureReason));
+  assert.match(prompts[1], /Completed the document inventory\./);
+  assert.equal(dispatcher.status().starts, 3);
+  const failed = dispatcher.status().jobs[0];
+  assert.equal(failed.state, "failed");
+  assert.equal(failed.reason, failureReason);
+  assert.equal(dispatcher.status().lastPoll.decisions[0].failureReason, failed.reason);
+  assert.equal(board.writes.length, 3);
+  assert.ok(board.rows[1][1].startsWith("Owner's original note.\n\n"));
+  assert.equal(board.rows[1][1].split(failureReason).length, 4);
+  assert.equal(board.rows[1][4], "Open");
+  assert.equal(board.rows[1][7], "Review context.");
+});
+
+test("pending failures survive a switch to shadow and a newly excluded row is never written", async t => {
+  const name = ["Rent", "Washers"].join("");
+  const board = fakeFailureBoard({ beforeRowRead: rows => { rows[1][6] = name; } });
+  const f = fixture(t, [], { ...board, launch() { throw new Error("Worker process could not start."); } });
+  await discoverAndDispatch(f.up.dispatcher);
+  f.profile.dispatcher.mode = "shadow";
+  const { dispatcher, queue } = f.reopen();
+  await dispatcher.tick();
+  assert.equal(queue.listFailures("fixture-board")[0].write_started_at, null);
+  assert.equal(board.rows[1][6], "", "Shadow must not reach the writer's fresh row read");
+  f.profile.dispatcher.mode = "live";
+  await dispatcher.tick();
+  assert.equal(board.rows[1][6], name);
+  assert.deepEqual(board.writes, []);
+  assert.equal(dispatcher.status().lastPoll.failureReports[0].code, "BOARD_ROW_UNAVAILABLE");
+  assert.equal(queue.listFailures("fixture-board")[0].write_started_at, null);
+});
+
+test("an ambiguous board write is only acknowledged by readback and is never blindly repeated", async t => {
+  for (const committed of [false, true]) {
+    const board = fakeFailureBoard({ onWrite(apply) {
+      if (committed) apply();
+      throw Object.assign(new Error("Board response did not arrive."), { code: "SHEET_TIMEOUT" });
+    } });
+    const f = fixture(t, [], { ...board, launch: ({ queue, runId }) => runLocalDispatch({
+      queue, runId, runner: async ({ onSpawn }) => {
+        onSpawn(456);
+        return { ok: false, failure: { kind: "error", reason: "Review failed at the final check." } };
+      },
+    }) });
+    await discoverAndDispatch(f.up.dispatcher);
+    await f.up.dispatcher.tick();
+    assert.equal(f.up.dispatcher.status().lastPoll.failureReports[0].code, "SHEET_TIMEOUT");
+    const { dispatcher, queue } = f.reopen();
+    await dispatcher.tick();
+    assert.equal(board.writes.length, 1);
+    assert.equal(queue.listFailures("fixture-board")[0].reported_at !== null, committed);
+    assert.equal(dispatcher.status().lastPoll.failureReports[0]?.code, committed ? undefined : "BOARD_WRITE_UNCONFIRMED");
+  }
+});
+
+test("a crashed claim with a recorded external action is held after both processes exit", async t => {
+  const f = fixture(t, [row(87)], {
+    launch({ queue, runId }) {
+      queue.beginLocal(runId, 123);
+      queue.recordStart(runId, 456);
+      queue.recordExternalAction(runId);
+    },
+  });
+  await discoverAndDispatch(f.up.dispatcher);
+  f.jump(3 * 60_000);
+  const { dispatcher } = f.reopen();
+  await discoverAndDispatch(dispatcher);
+  assert.equal(f.launches.length, 1);
+  const [job] = dispatcher.status().jobs;
+  assert.equal(job.state, "failed");
+  assert.match(job.reason, /External action outcome is unconfirmed.*worker and its harness exited/);
+});
+
+test("a lost release outcome is held and preserves the exact worker failure", async t => {
+  const f = fixture(t, [row(85, { title: "Deploy the approved release" })], {
+    launch: ({ queue, runId }) => runLocalDispatch({
+      queue, runId, runner: async ({ onSpawn }) => {
+        onSpawn(456);
+        throw Object.assign(new Error("No confirmation arrived from the release service."), { code: "ETIMEDOUT" });
+      },
+    }),
+  });
+  const { dispatcher } = f.up;
+  await discoverAndDispatch(dispatcher);
+  await dispatcher.tick();
+  assert.equal(f.launches.length, 1);
+  const job = dispatcher.status().jobs[0];
+  assert.equal(job.state, "failed");
+  assert.equal(JSON.parse(job.result_json).failure, "external_action_unconfirmed");
+  assert.match(job.reason, /External action outcome is unconfirmed.*No confirmation arrived from the release service\./);
+  assert.equal(dispatcher.status().lastPoll.decisions[0].failureReason, job.reason);
+});
+
+test("run-time auth failures open the circuit and are never retried", async t => {
+  const f = fixture(t, [row(86)], {
+    launch: ({ queue, runId }) => runLocalDispatch({
+      queue, runId, preflight: require("../../lib/v2/preflight.cjs").createPreflight({ store: f.up.store }),
+      runner: async ({ onSpawn }) => {
+        onSpawn(456);
+        return { ok: false, exitCode: 1, failure: { kind: "auth_expired", reason: "OAuth session revoked." } };
+      },
+    }),
+  });
+  await discoverAndDispatch(f.up.dispatcher);
+  await f.up.dispatcher.tick();
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.up.store.getQuota("antigravity").status, "auth_expired");
+  assert.equal(f.up.dispatcher.status().jobs[0].reason, "OAuth session revoked.");
+});
+
 test("a recovered launch cannot deliver its prompt without owning the start receipt", async t => {
   const f = fixture(t, [row(39)], {
     async launch({ queue, runId }) {
       let delivered = false;
       await runLocalDispatch({ queue, runId, pid: 123, runner: async ({ onSpawn }) => {
+        f.jump(3 * 60_000);
         queue.recover(() => false);
         onSpawn();
         delivered = true;
@@ -277,7 +514,7 @@ test("a recovered launch cannot deliver its prompt without owning the start rece
   });
   await discoverAndDispatch(f.up.dispatcher);
   assert.equal(f.up.dispatcher.status().lastPoll.decisions[0].reason, "worker_handoff");
-  assert.equal(f.up.dispatcher.status().jobs[0].state, "queued");
+  assert.equal(f.up.dispatcher.status().jobs[0].state, "retry_pending");
   assert.equal(f.up.dispatcher.status().starts, 0);
 });
 

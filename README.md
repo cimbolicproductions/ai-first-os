@@ -125,10 +125,16 @@ Without a Muse client checking this queue, Juno's rows remain queued.
 
 On Windows, `aios autostart on` registers the existing per-user sign-in launcher for
 the daemon supervisor. `aios autostart off` removes that registration. The supervisor
-restarts the daemon after a crash. A detached local worker stores its own receipts. The
-dispatcher retries work that never received a start receipt. It records an interrupted
-finish receipt when a worker disappears after recording a start. It preserves Juno's accepted
-work for result delivery after a restart.
+restarts the daemon after a crash. A detached local worker records a 2-minute lease and renews
+it every 30 seconds. The dispatcher checks that the worker and its harness have stopped before
+reclaiming an expired active run. A confirmed transient failure, timeout, or startup watchdog
+failure can retry the saved checkpoint twice. Each start counts toward the daily cap and goes
+through fresh preflight. The startup watchdog allows 2 minutes for the first output. Active
+`xhigh` planning gets a 10-minute window since the latest output, capped at 20 minutes total.
+The dispatcher holds unconfirmed external actions for review and records the failure in
+`aios dispatcher status`. In live mode it also adds each failure reason to the matching task's
+Latest note. It preserves existing text and checks the note for the run receipt if a write is
+unconfirmed. Juno's accepted work stays available for result delivery after a restart.
 
 ## Development & Verification
 

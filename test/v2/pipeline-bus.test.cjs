@@ -32,6 +32,63 @@ function allSignedIn() {
   }));
 }
 
+test("xhigh planning retries only twice from the saved stage and preserves the final error", async t => {
+  const tmp = mkTmp("aios-v2-xhigh-");
+  const store = createStore({ dbPath: ":memory:" });
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  store.upsertModel({ provider: "codex", modelId: "test-codex-workhorse", tier: "workhorse",
+    effortLevels: ["high", "xhigh"], status: "listed", isDefault: true });
+  const summary = "Plan the new data format.";
+  const task = store.createTask({ text: summary, brief: { summary, complexity: "complex" } });
+  const prompts = [];
+  const pipeline = createPipeline({
+    store, profileDir: tmp, runsDir: path.join(tmp, "runs"), worktreesDir: path.join(tmp, "worktrees"),
+    getProfile: () => ({}), detect: () => allSignedIn().filter(agent => agent.id === "codex"),
+    runner: async ({ prompt, effort, timeoutMs, maxTimeoutMs, startupTimeoutMs }) => {
+      assert.equal(effort, "xhigh");
+      assert.deepEqual([timeoutMs, maxTimeoutMs, startupTimeoutMs], [600_000, 1_200_000, 120_000]);
+      prompts.push(prompt);
+      throw Object.assign(new Error(`Planner attempt ${prompts.length} timed out.`), { code: "AGENT_TIMEOUT" });
+    },
+  });
+  const result = await pipeline.processTask(task.id);
+  assert.equal(prompts.length, 3);
+  assert.match(prompts[1], /## Worker handoff/);
+  assert.match(prompts[2], /Plan the new data format\./);
+  assert.equal(result.error, "Planner attempt 3 timed out.");
+  assert.equal(store.getTask(task.id).errorText, result.error);
+});
+
+test("pipeline failover stops when a worker reports an unconfirmed external action", async t => {
+  const tmp = mkTmp("aios-v2-external-");
+  const store = createStore({ dbPath: ":memory:" });
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  store.upsertModel({ provider: "codex", modelId: "test-codex-workhorse", tier: "workhorse",
+    effortLevels: ["high", "xhigh"], status: "listed", isDefault: true });
+  const summary = "Verify the project.";
+  const task = store.createTask({ text: summary, brief: { summary, complexity: "complex" } });
+  let attempts = 0;
+  const pipeline = createPipeline({
+    store, profileDir: tmp, runsDir: path.join(tmp, "runs"), worktreesDir: path.join(tmp, "worktrees"),
+    getProfile: () => ({}), detect: allSignedIn,
+    runner: async () => {
+      attempts++;
+      return { ok: false, externalAction: true, failure: { kind: "timeout", reason: "Approval service acknowledgement timed out." } };
+    },
+  });
+  const result = await pipeline.processTask(task.id);
+  assert.equal(attempts, 1);
+  assert.equal(result.status, "waiting_user");
+  assert.match(result.error, /External action outcome is unconfirmed.*Approval service acknowledgement timed out\./);
+  assert.equal(store.getTask(task.id).errorText, result.error);
+});
+
 test("full 3-stage critical pipeline: brief -> workhorse plan -> builder clarifies with planner -> workhorse build -> distinct auditor findings -> fix -> clean -> 1-tap ship", async () => {
   const tmp = mkTmp("aios-v2-pipe-");
   try {
@@ -55,7 +112,7 @@ test("full 3-stage critical pipeline: brief -> workhorse plan -> builder clarifi
     let auditAttempt = 0;
     const planners = [];
 
-    const fakeRunner = async ({ provider, prompt, cwd, resultFile, mode, model, effort, workerPath, timeoutMs }) => {
+    const fakeRunner = async ({ provider, prompt, cwd, resultFile, mode, model, effort, workerPath, timeoutMs, maxTimeoutMs }) => {
       assert.equal(preflights.length, calls.length + 1);
       assert.deepEqual(preflights.at(-1), { provider, modelId: model, effort, cwd });
       assert.equal(workerPath, `${provider}-fixture`);
@@ -71,7 +128,8 @@ test("full 3-stage critical pipeline: brief -> workhorse plan -> builder clarifi
         payload = { status: "plan_answer", answer: "Return 42 for valid input.", planAddendum: "Export value 42." };
       } else if (prompt.includes("AI-first OS Architect / Planner")) {
         planners.push(provider);
-        assert.equal(timeoutMs, 180000);
+        assert.equal(timeoutMs, effort === "xhigh" ? 600000 : 180000);
+        assert.equal(maxTimeoutMs, effort === "xhigh" ? 1200000 : undefined);
         if (planners.length === 1) return { ok: true, provider, structured: { status: "plan_ready" } };
         payload = { status: "plan_ready", planMarkdown: "# Plan\nUpdate index.js to export 42.\n", verificationCommands: ["node -e 'process.exit(0)'"] };
       } else if (prompt.includes("AI-first OS Builder")) {
