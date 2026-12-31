@@ -12,7 +12,7 @@ const { createDispatcher } = require("../../lib/v2/dispatcher.cjs");
 const { createDispatchQueue, chicagoDay } = require("../../lib/v2/dispatcher-store.cjs");
 const { runLocalDispatch } = require("../../lib/v2/dispatcher-worker.cjs");
 const { createDaemon } = require("../../lib/v2/daemon.cjs");
-const { saveProfile } = require("../../lib/v2/profile.cjs");
+const { normalizeProfile, saveProfile, withDispatcherProjects } = require("../../lib/v2/profile.cjs");
 const { readDispatchBoard } = require("../../lib/v2/board-status.cjs");
 
 const handoff = {
@@ -207,6 +207,32 @@ test("project fields cannot hide conflicting, protected, held or trial handoffs"
   assert.deepEqual(lastPoll.decisions[0].validationErrors, ["ambiguous_project"]);
   assert.deepEqual(lastPoll.decisions[3].validationErrors, ["ambiguous_project"]);
   assert.deepEqual(board.writes, []);
+});
+
+test("dispatcher projects sharing a saved path retain repo labels and protected identities", async t => {
+  const protectedName = ["Rent", "Washers", "SA"].join("");
+  const tasks = [row(1, { project: "org/local-repo" }), row(2, { project: "private-alias" }),
+    row(3, { project: "private-repo-alias" })];
+  const f = fixture(t, tasks, { mode: "shadow" });
+  const protectedByName = fs.mkdtempSync(path.join(f.workspace, "named-"));
+  const protectedByRepo = fs.mkdtempSync(path.join(f.workspace, "repo-"));
+  const saved = normalizeProfile({ projects: [
+    { name: "Saved", path: f.workspace },
+    { name: "Saved workspace A", path: protectedByName },
+    { name: "Saved workspace B", path: protectedByRepo },
+  ] });
+  const local = normalizeProfile({ projects: [
+    { name: "Local", repo: "org/local-repo", path: f.workspace },
+    { name: protectedName, aliases: ["private-alias"], path: protectedByName },
+    { name: "Private", repo: `org/${protectedName}`, aliases: ["private-repo-alias"], path: protectedByRepo },
+  ] });
+  f.profile.projects = withDispatcherProjects(saved, local.projects).projects;
+
+  await f.up.dispatcher.tick();
+  const { lastPoll, jobs, starts } = f.up.dispatcher.status();
+  assert.deepEqual(lastPoll.decisions.map(({ reason }) => reason),
+    ["would_dispatch", "excluded_project", "excluded_project"]);
+  assert.deepEqual([jobs.length, starts, f.checks.length, f.launches.length], [0, 0, 0, 0]);
 });
 
 test("live records terminal rows locally across restart and leaves Tasks and Done intact", async t => {
